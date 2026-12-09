@@ -8,17 +8,26 @@ way on a fresh database and on an existing one:
 - Language: matched by iso_code; created when missing; never renamed or
   deleted (the table is shared by all bots).
 - CompanyBot: matched by company + route; created, or the prompt fields, tools,
-  owned other_params keys and settings are updated to equal the file.
+  owned other_params keys and settings are updated to equal the file. A key
+  named in OTHER_PARAMS_MERGED_KEYS is set sub-key by sub-key: the file's
+  sub-keys are written, other sub-keys already in the row are kept.
 - Voice (primary rows only): matched by bot + type + language; created or
   updated; fallback rows are never touched.
 - BotVernacular: matched by bot + language; created or updated.
 - Flow: matched by flow_route; created, or only the differing fields are
   updated. Links to other bots are resolved by route. `languages` is the list
   of enabled LANGUAGES, in file order.
-- Media templates (optional): matched by flow + type. A stored file is never
+- Media templates (optional): matched by flow + type. If a flow has more than
+  one row of a type, the row downloads use (the lowest id) is managed and the
+  others are reported with a WARNING, never written. A template_name already
+  held by another row is skipped with a WARNING. A stored file is never
   overwritten.
 - Nothing is ever deleted. Rows that aren't in the file are listed as
   "not managed".
+- Gateway provider: --provider picks the provider. The default is
+  openrouter, the provider the bot files' SETTINGS use. For another provider,
+  the bot file's GATEWAY_MODELS supplies the model. SETTINGS gateway_provider
+  and gateway_model are set from it, and gateway_sub_provider is cleared.
 
 The run itself:
 1. A dry run (the default) prints every change and writes nothing.
@@ -68,6 +77,8 @@ UPDATED = 'UPDATED'
 UNCHANGED = 'UNCHANGED'
 SKIPPED = 'SKIPPED'
 CHANGES = (CREATED, UPDATED)
+
+DEFAULT_PROVIDER = 'openrouter'   # --provider default: the gateway_provider in the bot files' SETTINGS
 
 PART_COMMON = 'common'   # applied when any other part is accepted (Language rows)
 PART_BOT = 'bot'
@@ -224,6 +235,28 @@ def enabled_languages(module):
     return [lang['code'] for lang in getattr(module, 'LANGUAGES', ()) if lang.get('enabled', True)]
 
 
+def _merged_keys(module):
+    """OTHER_PARAMS keys the module sets sub-key by sub-key (optional; none by default)."""
+    return frozenset(getattr(module, 'OTHER_PARAMS_MERGED_KEYS', ()))
+
+
+def _merge_other_params(current, owned, merged_keys):
+    """The row's other_params with the file's owned keys written over it.
+
+    An owned key replaces the stored value whole, except a key in merged_keys whose stored value
+    is a dict: there only the file's sub-keys are written and the row's other sub-keys are kept
+    (e.g. per-deployment web_search.max_uses / allowed_domains). Keys the file doesn't own are kept.
+    """
+    merged = dict(current)
+    for key, value in owned.items():
+        stored = current.get(key)
+        if key in merged_keys and isinstance(stored, dict):
+            merged[key] = {**stored, **copy.deepcopy(value)}
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 # ── validation of the files (no DB) ──────────────────────────────────────────
 
 def validate_bot_module(module):
@@ -268,6 +301,11 @@ def validate_bot_module(module):
             problems.append(f'{route}: tool_context is not JSON-serialisable ({exc})')
     if not isinstance(module.OTHER_PARAMS, dict):
         problems.append(f'{route}: OTHER_PARAMS must be a dict')
+    else:
+        for key in _merged_keys(module):
+            if not isinstance(module.OTHER_PARAMS.get(key), dict):
+                problems.append(f'{route}: OTHER_PARAMS_MERGED_KEYS names {key!r}, which must be a dict in '
+                                f'OTHER_PARAMS')
 
     forbidden = sorted(set(module.SETTINGS) & ({'company', 'route', 'id'} | set(SECRET_FIELDS)))
     if forbidden:
@@ -275,6 +313,15 @@ def validate_bot_module(module):
     unknown = sorted(set(module.SETTINGS) - set(SETTING_FIELDS) - set(forbidden))
     if unknown:
         problems.append(f'{route}: SETTINGS has unknown CompanyBot fields {unknown}')
+    models = getattr(module, 'GATEWAY_MODELS', None)
+    if models is not None:
+        if not isinstance(models, dict) or not models or not all(
+                isinstance(k, str) and k and isinstance(v, str) and v for k, v in models.items()):
+            problems.append(f'{route}: GATEWAY_MODELS must map provider names to model names')
+        elif 'gateway_provider' in module.SETTINGS and \
+                models.get(module.SETTINGS['gateway_provider']) != module.SETTINGS.get('gateway_model'):
+            problems.append(f'{route}: GATEWAY_MODELS[{module.SETTINGS["gateway_provider"]!r}] must equal SETTINGS '
+                            f'gateway_model {module.SETTINGS.get("gateway_model")!r}')
 
     codes = []
     for i, lang in enumerate(languages):
@@ -457,8 +504,7 @@ def plan_bot(ctx):
             fields.append('tool_context')
         if module.OTHER_PARAMS:
             current_params = bot.other_params if isinstance(bot.other_params, dict) else {}
-            merged = dict(current_params)
-            merged.update(copy.deepcopy(module.OTHER_PARAMS))
+            merged = _merge_other_params(current_params, module.OTHER_PARAMS, _merged_keys(module))
             if merged != current_params:
                 diffs.append(_json_diff('other_params', current_params, merged))
                 bot.other_params = merged
@@ -503,8 +549,14 @@ def plan_bot(ctx):
                             f'search_knowledge_base in step with use_vector_service={row.use_vector_service}; '
                             f'check that setting)')
         params = row.other_params if isinstance(row.other_params, dict) else {}
+        merged_keys = _merged_keys(module)
         for key, value in module.OTHER_PARAMS.items():
-            if params.get(key) != value:
+            stored = params.get(key)
+            if key in merged_keys:
+                ok = isinstance(stored, dict) and all(stored.get(k) == v for k, v in value.items())
+            else:
+                ok = stored == value
+            if not ok:
                 problems.append(f'{o.label} other_params.{key} differs from the file after saving')
         for field, value in module.SETTINGS.items():
             if getattr(row, field) != value:
@@ -793,13 +845,23 @@ def plan_flow(ctx):
     return op
 
 
+def _download_template(flow, template_type):
+    """
+    The MediaTemplate row downloads use for this flow and type. Same query as the renderer
+    (chatbot/utils/media_preview/media_creation.py): filter(flow=, type=).first(), i.e. the lowest id.
+    """
+    return MediaTemplate.objects.filter(flow=flow, type=template_type).first()
+
+
 def plan_media_templates(ctx, templates):
-    """MediaTemplate rows of this script's flow (FLOW must be set)."""
+    """
+    MediaTemplate rows of this script's flow (FLOW must be set). A flow should have one row per type;
+    if it has more, the row downloads use is managed and the others are reported, never written.
+    A template_name already held by another row is skipped with a WARNING (never a rollback).
+    """
     flow_op = ctx.flow_op
     flow = flow_op.obj
-    existing = {}
-    if flow.pk:
-        existing = {t.type: t for t in MediaTemplate.objects.filter(flow=flow)}
+    released = {}   # template_name -> pk of the row an earlier template of this run renames away from it
     for spec in templates:
         label = f'[template {flow.flow_route} {spec["type"]} {spec["template_name"]}]'
         html = None
@@ -812,7 +874,16 @@ def plan_media_templates(ctx, templates):
                 file_bytes = fh.read()
             file_sha = _sha256(file_bytes)
             file_name = os.path.basename(spec['file_path'])
-        row = existing.get(spec['type'])
+        row = _download_template(flow, spec['type']) if flow.pk else None
+        pending_warnings = []
+        if row is not None:
+            others = list(MediaTemplate.objects.filter(flow=flow, type=spec['type']).exclude(pk=row.pk)
+                          .order_by('pk').values_list('pk', 'template_name'))
+            if others:
+                pending_warnings.append(
+                    f'flow {flow.flow_route} has {len(others) + 1} {spec["type"]} templates; downloads use id '
+                    f'{row.pk} ({row.template_name!r}), so this run manages that one. Never used, left as they '
+                    f'are (delete them in admin): ' + ', '.join(f'id {pk} ({name!r})' for pk, name in others))
         adopted = False
         if row is None:
             by_name = MediaTemplate.objects.filter(template_name=spec['template_name']).select_related('flow').first()
@@ -821,9 +892,15 @@ def plan_media_templates(ctx, templates):
                 ctx.warn(op, f'template_name {spec["template_name"]!r} belongs to flow '
                              f'{by_name.flow.flow_route!r}; not written (rename it there or here)')
                 continue
+            if by_name is not None and by_name.type != spec['type']:
+                op = ctx.add(Op('template', label, by_name, SKIPPED, PART_FLOW))
+                ctx.warn(op, f'template_name {spec["template_name"]!r} is taken by template id {by_name.pk}, a '
+                             f'{by_name.type} row with no flow; not written (rename or delete it in admin, or '
+                             f'rename it here)')
+                continue
             if by_name is not None:
                 row, adopted = by_name, True
-        fields, diffs, before, pending_warnings = [], [], {}, []
+        fields, diffs, before = [], [], {}
         file_needs_upload = False
         if row is None:
             row = MediaTemplate(type=spec['type'], template_name=spec['template_name'],
@@ -839,6 +916,21 @@ def plan_media_templates(ctx, templates):
                 diffs.append(f'flow: None -> {flow.flow_route} (row had no flow; re-attached)')
                 fields.append('flow')
             if row.template_name != spec['template_name']:
+                # template_name is unique: renaming onto a name another row holds would fail the save and
+                # roll back the whole run. Skip this template instead, unless an earlier template of this
+                # run frees that name (templates are applied in file order).
+                owner = (MediaTemplate.objects.filter(template_name=spec['template_name'])
+                         .exclude(pk=row.pk).select_related('flow').first())
+                if owner is not None and released.get(spec['template_name']) != owner.pk:
+                    op = ctx.add(Op('template', label, row, SKIPPED, PART_FLOW))
+                    for message in pending_warnings:
+                        ctx.warn(op, message)
+                    where = f'flow {owner.flow.flow_route!r}' if owner.flow_id else 'no flow'
+                    ctx.warn(op, f'template_name {spec["template_name"]!r} is taken by template id {owner.pk} '
+                                 f'({owner.type}, {where}); id {row.pk} ({row.template_name!r}) not written '
+                                 f'(rename or delete that row in admin, or rename it here)')
+                    continue
+                released[row.template_name] = row.pk
                 before['template_name'] = row.template_name
                 diffs.append(_value_diff('template_name', row.template_name, spec['template_name']))
                 row.template_name = spec['template_name']
@@ -889,6 +981,10 @@ def plan_media_templates(ctx, templates):
             problems = []
             if row.flow_id != ctx.flow_op.obj.pk:
                 problems.append(f'{o.label} is not linked to the flow after saving')
+            active = _download_template(ctx.flow_op.obj, spec['type'])
+            if active is None or active.pk != row.pk:
+                problems.append(f'{o.label} is not the {spec["type"]} template downloads use after saving '
+                                f'(downloads use id {active.pk if active else None})')
             if row.template_name != spec['template_name'] or row.constants_json != spec['constants_json'] \
                     or not texts_equal(row.template, html):
                 problems.append(f'{o.label} fields differ from the file after saving')
@@ -1081,21 +1177,54 @@ def apply_ops(ctx, ops):
         ctx.log(f'{op.label} VERIFIED ({op.action})')
 
 
+# ── gateway provider ─────────────────────────────────────────────────────────
+
+class _ProviderView:
+    """A bot module whose SETTINGS are for another gateway provider. The module itself is not changed."""
+
+    def __init__(self, module, settings):
+        self._module = module
+        self.SETTINGS = settings
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+
+def with_provider(module, provider):
+    """The bot module as it applies to `provider` (--provider).
+
+    For the file's own provider (SETTINGS gateway_provider), or no provider, the module is returned unchanged.
+    For another provider, the model comes from GATEWAY_MODELS. SETTINGS gateway_provider and gateway_model are
+    set from it, and gateway_sub_provider is cleared, because a sub-provider belongs to one provider.
+    """
+    if not provider or provider == module.SETTINGS.get('gateway_provider'):
+        return module
+    models = getattr(module, 'GATEWAY_MODELS', None) or {}
+    if provider not in models:
+        known = ', '.join(sorted(models)) or 'none'
+        raise SyncError(f'{module.ROUTE}: no model for --provider {provider!r} in GATEWAY_MODELS (has: {known}).')
+    settings = copy.deepcopy(module.SETTINGS)
+    settings.update(gateway_provider=provider, gateway_model=models[provider], gateway_sub_provider=None)
+    return _ProviderView(module, settings)
+
+
 # ── entry points ─────────────────────────────────────────────────────────────
 
 def run(*, script, bot_module, company_slug, do_apply=False, assume_yes=False, allow_breaking=False,
-        backup_dir=None, log=print, ask=None, link_hints=None, validators=(), flow_planners=()):
+        backup_dir=None, log=print, ask=None, link_hints=None, validators=(), flow_planners=(), provider=None):
     """
     Plan, print and (with do_apply) write one bot's configuration. Returns the exit code.
 
     validators: callables(bot_module) -> [problem] for extra files (e.g. check-in rules).
     flow_planners: callables(ctx) adding PART_FLOW ops after the flow is planned (rules, templates).
+    provider: the gateway provider (--provider); None keeps the file's SETTINGS (see with_provider).
     """
     problems = validate_bot_module(bot_module)
     for validator in validators:
         problems += validator(bot_module)
     if problems:
         raise SyncError('Invalid configuration files:\n  ' + '\n  '.join(problems))
+    bot_module = with_provider(bot_module, provider)
 
     company = Company.objects.filter(slug=company_slug).first()
     if company is None:
@@ -1114,7 +1243,8 @@ def run(*, script, bot_module, company_slug, do_apply=False, assume_yes=False, a
             planner(ctx)
 
     mode = 'APPLY' if do_apply else 'DRY RUN (nothing is written)'
-    log(f'{script} {getattr(bot_module, "RELEASE", "")}  company={company.slug}  {mode}')
+    gateway = f'{bot_module.SETTINGS.get("gateway_provider")} / {bot_module.SETTINGS.get("gateway_model")}'
+    log(f'{script} {getattr(bot_module, "RELEASE", "")}  company={company.slug}  gateway={gateway}  {mode}')
     log('')
     print_plan(ctx, dry_run=not do_apply)
     log('')
@@ -1157,6 +1287,9 @@ def build_parser(script, description):
     parser = argparse.ArgumentParser(prog=script, description=description,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--company', required=True, help='Company slug that owns the bot (routes are unique per company).')
+    parser.add_argument('--provider', default=DEFAULT_PROVIDER,
+                        help=f'Gateway provider for the bot (default: {DEFAULT_PROVIDER}). The model for it comes from '
+                             f'the bot file\'s GATEWAY_MODELS, e.g. --provider anthropic.')
     parser.add_argument('--apply', action='store_true', help='Write the changes (default: dry run, nothing written).')
     parser.add_argument('--yes', action='store_true', help='With --apply: answer yes to every question (non-interactive).')
     parser.add_argument('--allow-breaking', action='store_true',
@@ -1172,7 +1305,7 @@ def main(argv, *, script, description, **run_kwargs):
     try:
         return run(script=script, company_slug=options.company, do_apply=options.apply,
                    assume_yes=options.yes, allow_breaking=options.allow_breaking,
-                   backup_dir=options.backup_dir, **run_kwargs)
+                   backup_dir=options.backup_dir, provider=options.provider, **run_kwargs)
     except Refused as exc:
         print(f'Refused: {exc} Nothing written.', file=sys.stderr)
         return 2

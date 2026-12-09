@@ -7,17 +7,24 @@ the download_file tool's PDF and DOCX are rendered, i.e. when Saathi sends
 then clicks a download button.
 
 A MIP is created only when the plan is complete (goal, objective, duration,
-action steps and success indicators), both files exist, the chat belongs to the
+action steps and the success indicators field, which may be an empty list because
+the user can remove every indicator; an absent field means an in-progress
+download, which is not saved), both files exist, the chat belongs to the
 profile (services/session_ownership.py), and the chat is below
 its MIP limit (CompanyBot.other_params.mip.max_per_chat; when the bot sets none,
 settings.MIP_DEFAULT_MAX_PER_CHAT from env MIP_DEFAULT_MAX_PER_CHAT, 1 when unset). The plan
 is stored in English, from the LLM's original tool arguments, the same
 internal language as CompanyChat.message; MipDetails.language records the
 chat language, and the rendered files are in that language.
+Mip.title is the tool's `title` ("[challenge], [school or organisation]") with
+any leading plan label such as "Improvement Plan — " removed; the goal when empty.
 
 next_check_in_rule / next_check_in_on stay empty here (BE-03b fills them).
 Mip.company is the company of the chat's bot (`company_bot`), set once here; the
 admin filters and moderator scoping read it.
+Mip.user_id is the chat's user_id, else the owner profile's Elevate userid
+(Profile.userid, from Elevate's verified response). A chat signed in through Elevate
+can have no user_id of its own, e.g. when the local token decode gave none.
 """
 import logging
 from typing import NamedTuple
@@ -28,11 +35,11 @@ from django.db import transaction
 from chatbot.constants.constants import (
     DAYS_PER_MONTH, DAYS_PER_WEEK, DEFAULT_LANGUAGE_CODE, DURATION_UNIT_MONTH_PREFIX, DURATION_UNIT_WEEK_PREFIX,
     LOGGER_NAME, MIP_ARG_ACTION_PLAN, MIP_ARG_DURATION, MIP_ARG_GOAL, MIP_ARG_OBJECTIVE, MIP_ARG_SUCCESS_INDICATORS,
-    MIP_ARG_TITLE, MIP_BARE_NUMBER_RE, MIP_DURATION_DAYS_MAX, MIP_DURATION_DAYS_MIN,
-    MIP_DURATION_RE, MIP_FIELDS, MIP_FILE_DOCX, MIP_FILE_PDF, MIP_HISTORY_REASON_CREATED, MIP_MAX_PER_CHAT_KEY,
-    MIP_NUMBER_RE, MIP_OTHER_PARAMS_KEY, MIP_RULE_ASK_START_DATE, MIP_RULE_PLACEHOLDER_END_DATE,
+    MIP_ARG_TITLE, MIP_BARE_NUMBER_RE, MIP_DURATION_DAYS_MAX, MIP_DURATION_DAYS_MIN, MIP_DURATION_JOIN_RE,
+    MIP_DURATION_PLUS_JOIN_RE, MIP_DURATION_RE, MIP_FIELDS, MIP_FILE_DOCX, MIP_FILE_PDF, MIP_HISTORY_REASON_CREATED,
+    MIP_MAX_PER_CHAT_KEY, MIP_NUMBER_RE, MIP_OTHER_PARAMS_KEY, MIP_RULE_ASK_START_DATE, MIP_RULE_PLACEHOLDER_END_DATE,
     MIP_RULE_PLACEHOLDER_START_DATE, MIP_RULE_PLACEHOLDER_TITLE, MIP_STEP_ACTION, MIP_STEP_STATUS,
-    MIP_STEP_STATUS_PENDING, MIP_STEP_WEEK,
+    MIP_STEP_STATUS_PENDING, MIP_STEP_WEEK, MIP_TITLE_LABEL_RE,
 )
 from chatbot.models import ChatSession, Mip, MipCheckInRule, MipDetails, Profile
 from chatbot.models.enums import MipStatus
@@ -63,23 +70,56 @@ def _valid_days(days):
     return days if days is not None and MIP_DURATION_DAYS_MIN <= days <= MIP_DURATION_DAYS_MAX else None
 
 
+def _unit_days(unit):
+    """Days in one duration unit ("week" -> 7, "month" -> 30, "day" -> 1)."""
+    unit = unit.lower()
+    if unit.startswith(DURATION_UNIT_WEEK_PREFIX):
+        return DAYS_PER_WEEK
+    if unit.startswith(DURATION_UNIT_MONTH_PREFIX):
+        return DAYS_PER_MONTH
+    return 1
+
+
+def _duration_text_days(text):
+    """
+    Days in a duration's text, adding up the parts of a compound duration:
+    "5 weeks and 5 days" -> 40, "1 month, 2 weeks" -> 44.
+    An explicit "plus" or "+" between two parts states a sum, so the next part is always added,
+    whatever its unit or size: "1 week plus 10 days" -> 17, "10 days + 1 week" -> 17.
+    After any other joiner (space, comma, and, &) a next part is added only when its unit is smaller
+    and it is a remainder (fewer units than fit in one of the previous unit: under 7 days after
+    weeks, under 4 weeks after months). Anything else between the parts stops the count. So a
+    restatement such as "35 days (5 weeks)", "5 weeks (35 days)" or "5 weeks, 35 days total" is not
+    counted twice (-> 35).
+    Returns None when the text has no number with a unit.
+    """
+    total = prev_size = prev_end = None
+    for match in MIP_DURATION_RE.finditer(text):
+        count, size = int(match.group(1)), _unit_days(match.group(2))
+        if total is not None:
+            explicit_sum = MIP_DURATION_PLUS_JOIN_RE.fullmatch(text, prev_end, match.start())
+            remainder = (size < prev_size and count < prev_size // size
+                         and MIP_DURATION_JOIN_RE.fullmatch(text, prev_end, match.start()))
+            if not (explicit_sum or remainder):
+                break
+        total = (total or 0) + count * size
+        prev_size, prev_end = size, match.end()
+    return total
+
+
 def parse_duration_days(duration, action_plan=None):
     """
-    Plan length in days: "30 days" -> 30, "4 weeks" -> 28, "1 month" -> 30, "30" -> 30.
+    Plan length in days: "30 days" -> 30, "4 weeks" -> 28, "1 month" -> 30, "30" -> 30,
+    "5 weeks and 5 days" -> 40, "1 week plus 10 days" -> 17 (the same length the downloaded files show).
     Falls back to the last action step's week label x 7 ("Week 3–4" -> 28).
     Returns None when neither can be read (the plan then counts as incomplete).
     """
     if isinstance(duration, (int, float)) and not isinstance(duration, bool):
         return _valid_days(int(duration))
     if isinstance(duration, str):
-        match = MIP_DURATION_RE.search(duration)
-        if match:
-            number, unit = int(match.group(1)), match.group(2).lower()
-            if unit.startswith(DURATION_UNIT_WEEK_PREFIX):
-                number *= DAYS_PER_WEEK
-            elif unit.startswith(DURATION_UNIT_MONTH_PREFIX):
-                number *= DAYS_PER_MONTH
-            return _valid_days(number)
+        days = _duration_text_days(duration)
+        if days is not None:
+            return _valid_days(days)
         bare = MIP_BARE_NUMBER_RE.match(duration)
         if bare:
             return _valid_days(int(bare.group(1)))
@@ -101,6 +141,19 @@ def _text(value):
         parts = [str(v).strip() for v in value if isinstance(v, (str, int, float)) and str(v).strip()]
         return '\n'.join(parts) or None
     return None
+
+
+def _clean_title(title):
+    """
+    The MIP title without a leading plan label: "Improvement Plan — Basic Mathematics Concepts, LFGHS"
+    -> "Basic Mathematics Concepts, LFGHS". None when nothing is left (the caller then uses the goal).
+    """
+    if not title:
+        return None
+    cleaned = MIP_TITLE_LABEL_RE.sub('', title, count=1).strip()
+    if cleaned != title:
+        logger.info('[mip] removed the plan label from title %r', title)
+    return cleaned or None
 
 
 def build_mip_content(arguments):
@@ -132,20 +185,23 @@ def build_mip_content(arguments):
             return None, f'action step {i} has no action'
         steps.append({MIP_STEP_ACTION: action, MIP_STEP_WEEK: week, MIP_STEP_STATUS: MIP_STEP_STATUS_PENDING})
 
+    # Absent means an in-progress download (the tool passes only the sections done so far).
+    # Present but empty is a compiled plan: the Saathi prompt lets the user remove every indicator.
     raw_indicators = arguments.get(MIP_ARG_SUCCESS_INDICATORS)
+    if raw_indicators is None:
+        return None, 'success_indicators is missing'
     if isinstance(raw_indicators, str):
         raw_indicators = [raw_indicators]
-    indicators = [s.strip() for s in raw_indicators or [] if isinstance(s, str) and s.strip()] \
-        if isinstance(raw_indicators, list) else []
-    if not indicators:
-        return None, 'success_indicators is missing'
+    if not isinstance(raw_indicators, list):
+        return None, 'success_indicators is not a list'
+    indicators = [s.strip() for s in raw_indicators if isinstance(s, str) and s.strip()]
 
     duration_days = parse_duration_days(arguments.get(MIP_ARG_DURATION), raw_steps)
     if duration_days is None:
         return None, (f'duration {arguments.get(MIP_ARG_DURATION)!r} could not be read and no week label to '
                       f'fall back on')
 
-    title = _text(arguments.get(MIP_ARG_TITLE)) or goal
+    title = _clean_title(_text(arguments.get(MIP_ARG_TITLE))) or goal
     return {
         'title': title[:_TITLE_MAX],
         'goal': goal,
@@ -177,8 +233,8 @@ def create_mip_from_download(*, chat_session, profile_id, company_bot, content, 
     Create the Mip and its MipDetails in one transaction. Returns the Mip, or
     None when the chat is already at its MIP limit or required data is missing.
     """
-    if not chat_session or not chat_session.user_id:
-        logger.warning('[mip] chat %s has no user_id; MIP not saved', getattr(chat_session, 'session', None))
+    if not chat_session:
+        logger.warning('[mip] no chat; MIP not saved')
         return None
     if not profile_id:
         logger.warning('[mip] no profile for chat %s; MIP not saved', chat_session.session)
@@ -198,8 +254,12 @@ def create_mip_from_download(*, chat_session, profile_id, company_bot, content, 
             logger.warning('[mip] profile %s does not own chat %s (owner profile %s); MIP not saved',
                            profile_id, chat_session.session, locked.profile_id)
             return None
-        if not locked.user_id:
-            logger.warning('[mip] chat %s has no user_id; MIP not saved', chat_session.session)
+        # The chat's own user_id first (unchanged for chats that have one), else the owner's
+        # verified Elevate userid. Safe: the owner was just checked on this locked row.
+        user_id = locked.user_id or profile.userid
+        if not user_id:
+            logger.warning('[mip] chat %s and its profile %s have no user_id; MIP not saved',
+                           chat_session.session, profile_id)
             return None
         existing = Mip.objects.filter(chat_session_id=chat_session.pk).count()
         if existing >= max_per_chat:
@@ -209,7 +269,7 @@ def create_mip_from_download(*, chat_session, profile_id, company_bot, content, 
 
         mip = Mip(
             profile_id=profile_id,
-            user_id=locked.user_id,
+            user_id=user_id,
             chat_session=chat_session,
             company_id=getattr(company_bot, 'company_id', None),
             title=content['title'],
@@ -253,8 +313,17 @@ def render_rule_message(template, title):
         return template or ''
 
 
+def rule_chips(rule):
+    """A check-in rule's quick-reply chips, without blanks and non-strings; [] when it has none."""
+    return [c for c in (rule.quick_reply_chips or []) if isinstance(c, str) and c.strip()]
+
+
 def get_start_date_question(flow, title):
-    """(message, chips) from the flow's active ASK_START_DATE rule, or None when there is no such rule."""
+    """
+    (message, chips) from the flow's active ASK_START_DATE rule, or None when there is no such rule.
+    This is the first ask, sent right after the download, so it is the rule's fixed template; later
+    asks of the same rule are written by check_in_messages.compose_check_in.
+    """
     if flow is None:
         return None
     rule = MipCheckInRule.objects.filter(flow=flow, code=MIP_RULE_ASK_START_DATE, is_active=True).first()
@@ -263,5 +332,4 @@ def get_start_date_question(flow, title):
     message = render_rule_message(rule.message_template, title).strip()
     if not message:
         return None
-    chips = [c for c in (rule.quick_reply_chips or []) if isinstance(c, str) and c.strip()]
-    return message, chips
+    return message, rule_chips(rule)

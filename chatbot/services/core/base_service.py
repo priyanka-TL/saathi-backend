@@ -9,15 +9,22 @@ class BaseChatService:
     """Common service for shared database operations and utilities"""
 
     @staticmethod
-    def get_session_data(session_id, profile_id, bot_route):
+    def get_session_data(session_id, profile_id, bot_route, company_bot_id=None):
         """
         Retrieve common session data. When the chat belongs to another profile, returns
         forbidden=True with no chat and no chat history.
+
+        `company_bot_id` is the bot the WebSocket authenticate checked for this chat. It is used
+        as is: a route is unique per company only, and Elevate profiles have no company, so
+        looking the route up again can match another company's bot. The lookup by `bot_route`
+        is only for tasks queued without it.
         """
         chat_session = ChatSession.objects.filter(session=session_id).first()
         profile = Profile.objects.filter(id=profile_id).first()
 
-        if profile and profile.company_id:
+        if company_bot_id:
+            company_bot = CompanyBot.objects.get(pk=company_bot_id)
+        elif profile and profile.company_id:
             company_bot = CompanyBot.objects.get(company=profile.company, route=bot_route)
         else:
             company_bot = CompanyBot.objects.get(route=bot_route)

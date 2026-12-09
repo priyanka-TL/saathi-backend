@@ -31,14 +31,18 @@
     sets the limit; a bot without it uses the env var `MIP_DEFAULT_MAX_PER_CHAT`
     (1 when unset).
   - Saathi then asks for the start date (Today / Tomorrow / Pick a date).
-- **Bot configuration in code**: the four Saathi bots (title, MIP summary,
-  profile, saathi) are now set up from `chatbot/scripts/bot_setup/`, one script
+- **Bot configuration in code**: the five Saathi bots (title, MIP summary,
+  MIP check-in writer, profile, saathi) are now set up from `chatbot/scripts/bot_setup/`, one script
   per bot, covering prompt, tools, settings, languages, voices, vernaculars,
   flows, the 8 MIP check-in rules and the MIP media templates. The same command
   sets up a fresh database or updates an existing one; it is a dry run unless
   you pass `--apply`. See [Bot setup scripts](#bot-setup-scripts).
 - **New MIP summary bot**: `/saathi-mip-summary`, linked to the `saathi` flow as
   its `story_bot`.
+- **New MIP check-in writer bot**: `/saathi-mip-check-in` writes the text of each
+  MIP check-in message. The Saathi bot names it by route in
+  `other_params.mip.check_in_bot_route`; without it, check-ins are sent with the
+  rule's template wording.
 - No API, admin or Celery changes.
 
 ---
@@ -239,11 +243,13 @@ tables. Source: [`chatbot/migrations/`](../../../../chatbot/migrations/)
     </details>
 
 2.  **Sync the bots.** On the backend host, from the live directory, run the
-    four [bot setup scripts](#bot-setup-scripts) **in this order**:
+    five [bot setup scripts](#bot-setup-scripts) **in this order**:
     1. title
     2. MIP summary
-    3. profile
-    4. saathi (its flow links the title and story bots by route)
+    3. MIP check-in writer
+    4. profile
+    5. saathi (its flow links the title and story bots by route; its
+       `other_params` names the check-in writer by route)
 
     For each script:
     1. Run a **dry run** and review the output.
@@ -254,7 +260,8 @@ tables. Source: [`chatbot/migrations/`](../../../../chatbot/migrations/)
     cd /opt/deployment/backend/saathi-service/saathi-backend-service
     uv run --frozen python chatbot/scripts/bot_setup/sync_saathi_title_bot.py --company <slug>          # review
     uv run --frozen python chatbot/scripts/bot_setup/sync_saathi_title_bot.py --company <slug> --apply  # answer y
-    # same for sync_saathi_mip_summary_bot.py, sync_saathi_profile_bot.py, then sync_saathi_bot.py
+    # same for sync_saathi_mip_summary_bot.py, sync_saathi_mip_check_in_bot.py,
+    # sync_saathi_profile_bot.py, then sync_saathi_bot.py
     ```
 
     The expected first run is listed per script below.
@@ -265,8 +272,8 @@ tables. Source: [`chatbot/migrations/`](../../../../chatbot/migrations/)
     > Stop, add that config to the file (with an UPDATE NOTES entry), and
     > dry-run again before `--apply`.
 
-3.  **Verify.** Migrations applied, the new `.env` value in place, both services
-    active, `/health/` returns 200:
+3.  **Verify.** Migrations applied, the new `.env` value in place, the five
+    Saathi bots present, both services active, `/health/` returns 200:
 
     ```bash
     cd /opt/deployment/backend/saathi-service/saathi-backend-service
@@ -274,6 +281,9 @@ tables. Source: [`chatbot/migrations/`](../../../../chatbot/migrations/)
     grep '^MIP_DEFAULT_MAX_PER_CHAT=' .env                              # MIP_DEFAULT_MAX_PER_CHAT=1
     uv run --frozen python manage.py shell -c \
       "from django.conf import settings; print(settings.MIP_DEFAULT_MAX_PER_CHAT)"   # 1
+    uv run --frozen python manage.py shell -c \
+      "from chatbot.models import CompanyBot; print(sorted(CompanyBot.objects.filter(company__slug='<slug>', route__in=['/saathi-title', '/saathi-mip-summary', '/saathi-mip-check-in', '/saathi-profile', '/saathi-bot']).values_list('route', flat=True)))"
+    # all five routes, including /saathi-mip-check-in
     systemctl is-active saathi-uvicorn saathi-celery
     curl -fsS http://localhost:9000/health/
     ```
@@ -355,7 +365,6 @@ Exit codes:
 | `… --apply` | write, asking first |
 | `… --apply --yes` | write without asking |
 | `… --apply --allow-breaking` | also allow removing a tool or parameter, or making one required |
-| Locally: `./dev.sh backend-script chatbot/scripts/bot_setup/<script>.py --company shikshalokamstaging` | |
 
 ### 1. `sync_saathi_title_bot.py`: `/saathi-title`
 
@@ -374,7 +383,17 @@ tool and settings. No languages, voices or flow; the backend calls it directly.
 
 Expected first run: bot CREATED.
 
-### 3. `sync_saathi_profile_bot.py`: `/saathi-profile` + flow `saathi_profile`
+### 3. `sync_saathi_mip_check_in_bot.py`: `/saathi-mip-check-in`
+
+Writes `mip_check_in_bot.py`: the bot's prompt, the `write_check_in` tool and
+settings. No languages, voices or flow; the backend calls it directly
+(`chatbot/services/mip/check_in_messages.py`) to write each check-in message.
+The Saathi bot names it by route in `other_params.mip.check_in_bot_route`; when
+the row is missing, check-ins are sent with the rule's template wording.
+
+Expected first run: bot CREATED.
+
+### 4. `sync_saathi_profile_bot.py`: `/saathi-profile` + flow `saathi_profile`
 
 Writes `saathi_profile_bot.py`: the bot's prompt, the `submit_user_context` /
 `respond_to_user` tools and settings, the Language rows, 20 voices (STT, TTS,
@@ -384,10 +403,11 @@ the `saathi_profile` flow.
 Expected first run: bot and flow UNCHANGED, or UPDATED only where production
 differs; missing voices and vernaculars CREATED.
 
-### 4. `sync_saathi_bot.py`: `/saathi-bot` + flow `saathi`
+### 5. `sync_saathi_bot.py`: `/saathi-bot` + flow `saathi`
 
 Writes:
-- from `saathi_bot.py`: the bot's prompt, tools, `other_params.mip`, settings,
+- from `saathi_bot.py`: the bot's prompt, tools, `other_params.mip` (including
+  `check_in_bot_route` → `/saathi-mip-check-in`), settings,
   the Language rows, 15 voices, 5 vernaculars and the `saathi` flow (links
   `title_bot` → `/saathi-title` and `story_bot` → `/saathi-mip-summary` by
   route);
@@ -406,14 +426,25 @@ Expected first run:
 ### Fresh install
 
 On a new environment with no bot rows:
-1. Run `./dev.sh setup backend` (on a server: `migrate` + `prepare_db`) for the
-   tables, Provider rows and company. The seed isn't needed.
-2. Run the four scripts with `--apply` in the order above.
+1. Create the tables, Provider rows and company (the seed isn't needed).
+   `prepare_db` also runs the migrations; set `COMPANY_SLUG` to the `<slug>` you
+   pass to the scripts.
+
+   ```bash
+   COMPANY_SLUG=<slug> uv run --frozen python manage.py prepare_db --schemas shikshalokam
+   ```
+
+2. Run the five scripts with `--apply` in the order above.
 3. Re-run each dry run: all must report `0 to create, 0 to update`.
 
 If `sync_saathi_bot.py` runs before the title and MIP summary bots exist, it
 creates the flow anyway, prints a WARNING naming the missing script, and links
 those bots on its next run.
+
+`sync_saathi_bot.py` only stores the check-in writer's route; it does **not**
+warn when `/saathi-mip-check-in` is missing. If `sync_saathi_mip_check_in_bot.py`
+is skipped, nothing fails, but every check-in is sent with the rule's template
+wording. Deploy [step 3](#deploy-steps) checks that the row exists.
 
 ---
 
@@ -428,7 +459,7 @@ those bots on its next run.
   [`services/mip/creation.py`](../../../../chatbot/services/mip/creation.py),
   [`common_handler.py`](../../../../chatbot/services/response_handlers/common_handler.py)
 - Bot configuration (source of truth): [`chatbot/scripts/bot_setup/`](../../../../chatbot/scripts/bot_setup/)
-  (data modules, shared [`engine.py`](../../../../chatbot/scripts/bot_setup/engine.py), the four
+  (data modules, shared [`engine.py`](../../../../chatbot/scripts/bot_setup/engine.py), the five
   `sync_saathi_*.py` scripts). To keep a copy of a bot's current config, export
   it in Django admin (Company bots → select → **Export selected bots**).
 - Future changes:

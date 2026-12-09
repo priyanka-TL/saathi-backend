@@ -1,22 +1,30 @@
 from chatbot.models import ChatStatus, CompanyChat, CompanyBotTypeChoices, LLMProvider, Voice, VoiceType
 from chatbot.constants.constants import (
     EXTRA_CONTENT_KEY, FINISH_REASON_STOP, INITIATED_BY_AI, MIP_FILE_DOCX, MIP_FILE_PDF, MIP_IDS_KEY,
-    MIP_INDICATOR_KEY, MIP_INDICATOR_SESSION_KEY, MIP_INDICATOR_SHOW_KEY, MIP_READY_MESSAGE, QUICK_REPLY_CHIPS_KEY,
+    MIP_INDICATOR_KEY, MIP_INDICATOR_SESSION_KEY, MIP_INDICATOR_SHOW_KEY, MIP_READY_MESSAGE, MIP_RULE_ASK_START_DATE,
 )
 from chatbot.models.company_models import CompanyStateMachine
 from chatbot.services.response_handlers.base_response_handler import BaseResponseHandler, channel_layer
 from asgiref.sync import async_to_sync
 from chatbot.utils.shiksha_chaupal.date_utils import handle_date_prompt
 from chatbot.celery_tasks.common_chat_tasks import save_in_company_db
-from chatbot.celery_tasks.handle_message import translate_and_send_message
+from chatbot.celery_tasks.handle_message import send_bot_message, translate_and_send_message, translate_bot_message
 from chatbot.utils.audio_provider_utils import text_translate_provider
 from functools import lru_cache
 import logging
 import json
 import os
+import re
 from json_repair import repair_json
 
 logger = logging.getLogger('django')
+
+_elevate_profile_value_pattern = os.getenv('ELEVATE_PROFILE_VALUE_REGEX')
+try:
+    ELEVATE_PROFILE_VALUE_REGEX = re.compile(_elevate_profile_value_pattern) if _elevate_profile_value_pattern else None
+except re.error as e:
+    logger.error('[onboarding_profile] invalid ELEVATE_PROFILE_VALUE_REGEX — validation disabled: %s', e)
+    ELEVATE_PROFILE_VALUE_REGEX = None
 
 
 def _translate_saved_text(message, language, voice_provider):
@@ -786,13 +794,24 @@ class CommonResponseHandler(BaseResponseHandler):
     def _handle_profile_tool_response(self, response, chat_session, chunks, **kwargs):
         """Handle submit_user_context — mark onboarding complete, push context to Elevate, inject into extra_content."""
         arguments = response['function_call'].get('arguments', {})
+        logger.info(
+            '[onboarding_profile] step=1 tool_call received session=%s raw_arguments_type=%s raw_arguments=%s',
+            kwargs.get('session_id'), type(arguments).__name__, arguments
+        )
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
             except json.JSONDecodeError:
+                logger.error('[onboarding_profile] step=1 arguments not valid JSON — repairing raw=%r', arguments)
                 arguments = repair_json(arguments, return_objects=True)
 
         profile_id = kwargs.get('profile_id')
+        logger.info(
+            '[onboarding_profile] step=2 parsed arguments=%s profile_id=%s access_token_present=%s channel_name=%s',
+            arguments, profile_id, bool(kwargs.get('access_token')), kwargs.get('channel_name')
+        )
+        if not profile_id:
+            logger.error('[onboarding_profile] step=2 no profile_id in kwargs — skipping save and Elevate update')
         if profile_id:
             self._save_submitted_user_context(
                 profile_id, arguments,
@@ -819,19 +838,37 @@ class CommonResponseHandler(BaseResponseHandler):
         this happens rarely (once per onboarding), so there's no need to wait for a reconnect/re-fetch from Elevate."""
         from chatbot.models.profile_models import Profile
         try:
+            if not isinstance(arguments, dict):
+                logger.error('[onboarding_profile] step=3 arguments is %s, not dict — value=%r',
+                             type(arguments).__name__, arguments)
+                arguments = {}
+
+            cleaned_arguments = {}
+            for field in ('name', 'role', 'school_name', 'district', 'state'):
+                value = arguments.get(field)
+                if value is None:
+                    continue
+                value = str(value)
+                cleaned = value
+                if ELEVATE_PROFILE_VALUE_REGEX is not None:
+                    cleaned = ''.join(c for c in value if ELEVATE_PROFILE_VALUE_REGEX.match(c))
+                    cleaned = ' '.join(cleaned.split())
+                if cleaned != value:
+                    logger.info('[onboarding_profile] step=3 cleaned field=%s %r -> %r', field, value, cleaned)
+                if cleaned:
+                    cleaned_arguments[field] = cleaned
+                else:
+                    logger.error('[onboarding_profile] step=3 dropping field=%s — no valid characters in %r', field, value)
+            arguments = cleaned_arguments
+
             profile = Profile.objects.filter(id=profile_id).first()
             if not profile:
-                logger.info('[submit_user_context] profile not found for id=%s', profile_id)
+                logger.error('[onboarding_profile] step=3 profile not found for id=%s', profile_id)
                 return
-
-            other_params = profile.other_params or {}
-            other_params['is_onboarding_completed'] = True
-            profile.other_params = other_params
-            profile.save(update_fields=['other_params'])
-            logger.info('[submit_user_context] marked onboarding complete for profile id=%s', profile_id)
 
             if channel_name:
                 field_map = {
+                    'name': 'name',
                     'role': 'designation',
                     'school_name': 'org_associated',
                     'district': 'district',
@@ -847,11 +884,16 @@ class CommonResponseHandler(BaseResponseHandler):
                         "type": "profile_update",
                         "ums_profile_updates": ums_profile_updates,
                     })
-                    logger.info('[submit_user_context] pushed live ums_profile update=%s', ums_profile_updates)
+                    logger.info('[onboarding_profile] step=3 pushed live ums_profile update=%s', ums_profile_updates)
 
-            if access_token:
+            if not access_token:
+                logger.error('[onboarding_profile] step=4 no access_token — Elevate update skipped for profile id=%s',profile_id)
+                return
+
+            if arguments:
+                logger.info('[onboarding_profile] step=4 calling update_elevate_profile profile_id=%s', profile_id)
                 from chatbot.utils.elevate.profile_utils import update_elevate_profile
-                update_elevate_profile(
+                result = update_elevate_profile(
                     access_token=access_token,
                     name=arguments.get('name'),
                     role=arguments.get('role'),
@@ -859,9 +901,23 @@ class CommonResponseHandler(BaseResponseHandler):
                     district=arguments.get('district'),
                     state=arguments.get('state'),
                 )
+                if isinstance(result, dict) and result.get('error'):
+                    logger.error('[onboarding_profile] step=5 Elevate update FAILED profile_id=%s result=%s',
+                                 profile_id, result)
+                    return
+                logger.info('[onboarding_profile] step=5 Elevate update done profile_id=%s result=%s',
+                            profile_id, result)
+            else:
+                logger.info('[onboarding_profile] step=4 no valid fields to send — Elevate update skipped')
+
+            other_params = profile.other_params or {}
+            other_params['is_onboarding_completed'] = True
+            profile.other_params = other_params
+            profile.save(update_fields=['other_params'])
+            logger.info('[onboarding_profile] step=6 marked is_onboarding_completed=True locally for profile id=%s', profile_id)
 
         except Exception as e:
-            logger.error('[submit_user_context] failed to save profile context: %s', e, exc_info=True)
+            logger.error('[onboarding_profile] failed to save profile context: %s', e, exc_info=True)
 
     def _translate_download_arguments(self, arguments: dict, language: str, company_bot) -> dict:
         if language == 'en':
@@ -971,19 +1027,30 @@ class CommonResponseHandler(BaseResponseHandler):
 
     def _send_mip_start_date_question(self, mip_followup, *, chat_session, company_bot, session_id,
                                       channel_name, language, profile_id):
-        """Send and save the start-date question as its own bot message, after the download message."""
+        """
+        Save, then send, the start-date question as its own bot message, after the download message.
+
+        Nothing asks the start-date question again later, so it is saved before the live send: the chat
+        shows saved messages when it is opened, so a failed send still leaves the question, its MIP and
+        its indicator in the chat. Translating, saving and sending each fail on their own, without
+        stopping the next step.
+        """
+        from chatbot.services.mip.check_in_messages import check_in_extra_content
+
         message, chips = mip_followup.question
-        extra_content = {QUICK_REPLY_CHIPS_KEY: list(chips), **mip_followup.extra}
+        mip_pk = mip_followup.mip.pk
+        # Saved as an ASK_START_DATE check-in, so the later asks see it (check_in_messages.previous_check_ins).
+        extra_content = {**check_in_extra_content(mip_followup.mip, MIP_RULE_ASK_START_DATE, chips),
+                         **mip_followup.extra}
+
+        translated_message = None
         try:
-            translated_message = translate_and_send_message(
-                accumulated_message=message,
-                current_channel_name=channel_name,
-                current_step_number=chat_session.current_step,
-                finish_reason=FINISH_REASON_STOP,
-                route=language,
-                company_bot=company_bot,
-                extra_content=extra_content,
-            )
+            translated_message, extra_content = translate_bot_message(message, language, company_bot, extra_content)
+        except Exception:
+            logger.exception('[mip] translating the start-date question for MIP %s failed; '
+                             'saving and sending it in English', mip_pk)
+
+        try:
             save_in_company_db(
                 session_id=session_id,
                 profile_id=profile_id,
@@ -996,7 +1063,14 @@ class CommonResponseHandler(BaseResponseHandler):
                 other_params={EXTRA_CONTENT_KEY: extra_content},
             )
         except Exception:
-            logger.exception('[mip] sending the start-date question for MIP %s failed', mip_followup.mip.pk)
+            logger.exception('[mip] saving the start-date question for MIP %s failed', mip_pk)
+
+        try:
+            send_bot_message(channel_name, translated_message or message, FINISH_REASON_STOP,
+                             chat_session.current_step, extra_content)
+        except Exception:
+            logger.exception('[mip] sending the start-date question for MIP %s failed; '
+                             'the chat shows the saved question when it is opened again', mip_pk)
 
     def _handle_freeflow_function_call(self, response, chat_session, chunks, **kwargs):
         """Handle function calls for FREE_FLOW bots (like download_file)"""
@@ -1149,13 +1223,13 @@ class CommonResponseHandler(BaseResponseHandler):
                 bot_message = arguments.get('bot_message', f"Your file '{filename}' is ready to download.")
                 extra_content_to_send = {'download': download}
                 if mip_followup:
+                    # The MIP and the chat's red dot go on the download message too, so they
+                    # don't depend on the start-date question being delivered.
+                    extra_content_to_send.update(mip_followup.extra)
                     if mip_followup.question:
                         # The start-date question follows as its own message, so the
                         # download message is only the fixed confirmation.
                         bot_message = MIP_READY_MESSAGE
-                    else:
-                        # No ASK_START_DATE rule: still switch the chat's red dot on.
-                        extra_content_to_send.update(mip_followup.extra)
 
             preamble_already_sent = (kwargs.get('llm_extra_content') or {}).get('_text_streamed_to_ws', False)
             if preamble_already_sent:

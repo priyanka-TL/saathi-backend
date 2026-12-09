@@ -30,6 +30,13 @@ fields.
    - LANGUAGES;
    - VOICES (STT, TTS and translate for en, hi, kn, or, ta; 15 rows).
    The TextToText voices are what title_tasks.py uses to translate titles.
+2. gateway_model is Haiku 5.5, like the other Saathi bots. Haiku 5.5 rejects
+   a conversation that ends with an assistant turn, so title_tasks.py drops
+   the bot's last reply before the call. Prompts, tools and voices are
+   unchanged.
+3. GATEWAY_MODELS: the model for each gateway provider. The sync script's
+   --provider picks one (default openrouter, as in SETTINGS); --provider
+   anthropic writes anthropic / claude-haiku-5-5. Nothing else changed.
 """
 
 import copy
@@ -252,7 +259,7 @@ SETTINGS = {
     'provider': 'anthropic',
     'llm_model': 'claude-haiku-4-5',
     'gateway_provider': 'openrouter',
-    'gateway_model': 'anthropic/claude-haiku-4.5',
+    'gateway_model': 'anthropic/claude-haiku-5.5',
     'gateway_sub_provider': None,
     'max_token': 2048,
     'bot_temperature': 0.0,
@@ -268,4 +275,11 @@ SETTINGS = {
     'enable_cache': False,
     'cache_ttl': None,
     'cache_targets': [],
+}
+
+# Model per gateway provider. The sync script's --provider picks one (default openrouter, the provider in
+# SETTINGS) and writes it as gateway_provider / gateway_model.
+GATEWAY_MODELS = {
+    'openrouter': 'anthropic/claude-haiku-5.5',
+    'anthropic': 'claude-haiku-5-5',
 }

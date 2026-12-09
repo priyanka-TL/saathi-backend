@@ -18,12 +18,14 @@ class ChatOrchestrator:
         self.prompt_builder = PromptBuilder()
         self.message_handler = MessageHandler()
 
-    def process_chat_request(self, channel_name, session_id, profile_id, language, access_token=None, ums_profile=None):
+    def process_chat_request(self, channel_name, session_id, profile_id, language, access_token=None, ums_profile=None,
+                             company_bot_id=None):
         """Main processing method"""
         try:
             # Get session data
             session_data = self.base_service.get_session_data(
-                session_id=session_id, profile_id=profile_id, bot_route=self.bot_strategy.get_route()
+                session_id=session_id, profile_id=profile_id, bot_route=self.bot_strategy.get_route(),
+                company_bot_id=company_bot_id
             )
             if session_data.get('forbidden'):
                 # Another user's chat: answer with a generic message and nothing from that chat.

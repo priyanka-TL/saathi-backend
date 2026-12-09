@@ -5,6 +5,10 @@ import re
 import requests
 from django.conf import settings
 
+from chatbot.constants.constants import (
+    OPENROUTER_WEB_SEARCH_TOOL_NAME, WEB_SEARCH_ENGINES_UNKNOWN_NAME, WEB_SEARCH_TOOL_NAME,
+)
+
 logger = logging.getLogger('django')
 
 _BASE_URL = os.getenv('LLM_GATEWAY_BASE_URL', 'http://localhost:8000')
@@ -62,6 +66,26 @@ def build_web_search_tool(company_bot, provider, max_uses) -> dict | None:
     if excluded:
         tool['blocked_domains'] = excluded  # Anthropic's name for excluded_domains
     return tool
+
+
+def web_search_tool_name(company_bot, provider=None) -> str | None:
+    """The name the model sees for the web search tool build_web_search_tool adds, or None when not known.
+
+    anthropic: Anthropic's own `web_search`. openrouter: `openrouter_web_search` for a non-native engine
+    (e.g. exa); with the native or auto engine OpenRouter may pass the provider's own tool, so the name is
+    not known. Other providers get no tool. `provider` is the bot's effective provider when the caller has
+    it already (get_effective_provider_model).
+    """
+    if provider is None:
+        provider = get_effective_provider_model(company_bot)[0]
+    if provider == 'anthropic':
+        return WEB_SEARCH_TOOL_NAME
+    if provider == 'openrouter':
+        cfg = (company_bot.other_params or {}).get('web_search') or {}
+        engine = cfg.get('engine') or settings.WEB_SEARCH_ENGINE_OPENROUTER
+        if engine not in WEB_SEARCH_ENGINES_UNKNOWN_NAME:
+            return OPENROUTER_WEB_SEARCH_TOOL_NAME
+    return None
 
 
 def build_gateway_params(company_bot) -> dict:

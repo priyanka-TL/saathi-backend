@@ -9,8 +9,9 @@ from chatbot.chat_auth import IsVerifiedCaller, VerifiedTokenAuthentication
 from chatbot.filter.drf_filter import ChatSessionProfileFilter
 from chatbot.parsers import StrictJSONParser
 from chatbot.models import ChatSession, BotVernacular, SessionFlowName
-from chatbot.models.company_models import CompanyChat, CompanyChatFeedback, CompanyBot, Flow
+from chatbot.models.company_models import CompanyChat, CompanyChatFeedback, Flow
 from chatbot.serializer.base_serializer import ChatSessionSerializer
+from chatbot.services.chat_bot_access import chat_bots
 from chatbot.serializer.company_serializer import (
     CompanyBotSerializer, BotVernacularSerializer,
     FlowLanguagesSerializer, FlowConnectionInfoSerializer
@@ -77,19 +78,24 @@ class CompanyChatFeedbackCreateView(generics.CreateAPIView):
 
 
 class CompanyBotListCreateView(generics.ListAPIView):
-    """Public chat metadata only. Configuration is managed in Django admin."""
+    """Public chat metadata only, for chat bots only (helper bots are not listed).
+    Configuration is managed in Django admin."""
 
     permission_classes = [AllowAny]
-    queryset = CompanyBot.objects.all()
     serializer_class = CompanyBotSerializer
     filter_backends = [django_filters.rest_framework.DjangoFilterBackend]
     filterset_fields = ['name', 'company__name', 'company__slug', 'route']
 
+    def get_queryset(self):
+        return chat_bots()
+
 
 class CompanyBotRetrieveUpdateDestroyView(generics.RetrieveAPIView):
     permission_classes = [AllowAny]
-    queryset = CompanyBot.objects.all()
     serializer_class = CompanyBotSerializer
+
+    def get_queryset(self):
+        return chat_bots()
 
 
 class BotVernacularListCreateView(generics.ListAPIView):

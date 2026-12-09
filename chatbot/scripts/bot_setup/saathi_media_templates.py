@@ -6,9 +6,12 @@ Gotenberg, MIP_DOCX is a .docx rendered with docxtpl
 
 Single source of truth. chatbot/scripts/bot_setup/sync_saathi_bot.py writes
 these on every run:
-- rows are matched by flow + type;
+- rows are matched by flow + type; if the flow has more than one row of a
+  type, the one downloads use (the lowest id) is written and the others are
+  reported with a WARNING, never written;
 - template_name, constants_json and the template text/file are made equal to
-  this file;
+  this file; if another row already holds the template_name, that template is
+  skipped with a WARNING (the rest of the run still applies);
 - rows are never deleted;
 - a stored file is never overwritten: if the file already in storage has the
   same bytes, it is reused; otherwise the file is uploaded under a new, unique

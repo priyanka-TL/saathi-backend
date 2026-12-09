@@ -9,7 +9,8 @@ Typed boxes (MIP ID, user ID, session ID = the Saathi chat; on the MipStory scre
 external session ID = the story provider's own session) and the date ranges render as inputs
 inside Jazzmin's filter form (templates/admin/filters/), so both a plain submit and the
 Search-button script in templates/admin/filter.html put their values in the URL. An
-empty value means "no filter", and the "x" link next to a filled box clears it.
+empty value means "no filter": emptying a box and pressing Search clears it, as does the
+"x" link next to a filled box.
 The Mip and MipStory screens' created-date dropdown is MipCreatedDateFilter (a subset of the shared one).
 """
 from django.contrib import admin

@@ -4,9 +4,15 @@ from asgiref.sync import async_to_sync
 from django.db import transaction
 from chatbot.celery_tasks.common_chat_tasks import save_in_company_db
 from chatbot.celery_tasks.handle_message import translate_and_send_message
+from chatbot.constants.constants import (
+    CHIPS_FOLLOW_UP_INSTRUCTION, FINISH_REASON_STOP, MAX_PARALLEL_KB_CALLS, OPENROUTER_WEB_SEARCH_TOOL_NAME,
+    QUICK_REPLY_CHIPS_KEY, REQUIRE_RESPOND_TO_USER_PARAM, RESPOND_TO_USER_TOOL_NAME, SOURCE_DISCLOSURE_GENERAL_LINE,
+    SOURCE_DISCLOSURE_INTERNET_LINE, SOURCE_DISCLOSURE_NEW_PLAN_LINE, SOURCE_DISCLOSURE_ONCE_PER_CHAT,
+    SOURCE_DISCLOSURE_PARAM, SOURCE_DISCLOSURE_SEARCH_FIRST, WEB_SEARCH_RETRY_INSTRUCTION, WEB_SEARCH_TOOL_NAME,
+)
 from chatbot.llm_models.llm_gateway import (
     RAW_WEB_SEARCH_PROVIDERS, build_call_metadata, build_gateway_params, build_web_search_tool, call_llm_gateway,
-    call_llm_gateway_stream, get_effective_provider_model, web_search_budget,
+    call_llm_gateway_stream, get_effective_provider_model, web_search_budget, web_search_tool_name,
 )
 from chatbot.models import ChatSession, ChatStatus, CompanyBotTypeChoices
 from chatbot.models.bot_vernacular_model import BotVernacular
@@ -37,7 +43,7 @@ class BaseResponseHandler(ABC):
         self.preprocessing_service = PreprocessingService()
         self.postprocessing_service = PostprocessingService()
         self._executable_tools = {'search_knowledge_base'}
-        self._gateway_handled_tools = {'web_search'}
+        self._gateway_handled_tools = {WEB_SEARCH_TOOL_NAME, OPENROUTER_WEB_SEARCH_TOOL_NAME}
         self._metadata_tools = {'respond_to_user'}
 
     def get_error_message(self, company_bot, language):
@@ -55,6 +61,218 @@ class BaseResponseHandler(ABC):
         # The gateway passes 'length' (LiteLLM, OpenAI style) or 'max_tokens' (Anthropic direct).
         if finish_reason in ('length', 'max_tokens'):
             logger.warning(f'[gateway] reply truncated by max_tokens (finish_reason={finish_reason}) session={session_id}')
+
+    def _needs_chips_follow_up(self, company_bot, tools, text, finish_reason, use_stream):
+        """True when a bot that must end every reply with respond_to_user ended this one with text only.
+
+        Only for a complete reply (a truncated one is sent as it is, T07) that was not streamed (streamed text
+        is already on the client), and only when respond_to_user was offered.
+        """
+        other = getattr(company_bot, 'other_params', None) or {}
+        return (
+            other.get(REQUIRE_RESPOND_TO_USER_PARAM) is True
+            and not use_stream
+            and finish_reason == FINISH_REASON_STOP
+            and isinstance(text, str) and bool(text.strip())
+            and RESPOND_TO_USER_TOOL_NAME in self._tool_names(tools)
+        )
+
+    def _request_chips(self, messages, text, *, company_bot, session_id, profile_id, tools, turn_usage,
+                       request_ids, metadata):
+        """One follow-up call for the chips of a reply that skipped respond_to_user; the chips, or None.
+
+        The reply text is kept as it is: only respond_to_user's chips are taken from this call. Web search is
+        not offered, so the follow-up cannot search again.
+        """
+        logger.info(f'[tool_loop] reply ended without respond_to_user — asking for chips session={session_id}')
+        follow_up = list(messages) + [
+            {'role': 'assistant', 'content': text},
+            {'role': 'user', 'content': CHIPS_FOLLOW_UP_INSTRUCTION},
+        ]
+        result = self._call_gateway_non_stream(
+            gateway_messages=follow_up, company_bot=company_bot, session_id=session_id, profile_id=profile_id,
+            tools=tools, tool_choice='auto', retrieved_chunks=None, append_to_last=False, use_web_search=False,
+            turn_usage=turn_usage, request_ids=request_ids, metadata=metadata,
+        )
+        extra = result[1] if isinstance(result, tuple) and len(result) == 3 else None
+        if isinstance(extra, dict) and extra.get('_respond_to_user_handled') \
+                and extra.get(QUICK_REPLY_CHIPS_KEY) is not None:
+            chips = extra[QUICK_REPLY_CHIPS_KEY]
+            logger.info(f'[tool_loop] chips follow-up returned {len(chips)} chips session={session_id}')
+            return chips
+        logger.warning(f'[tool_loop] chips follow-up did not call respond_to_user — reply sent without chips '
+                       f'session={session_id}')
+        return None
+
+    def _executable_calls(self, raw_calls):
+        """The calls of one response the backend runs: [{id, name, arguments}], at most MAX_PARALLEL_KB_CALLS.
+
+        `raw_calls` yields (id, name, arguments as a JSON string or a dict). Arguments that don't parse are
+        repaired, and anything that is not an object becomes {}.
+        """
+        import json
+        calls = []
+        for call_id, name, raw_args in raw_calls:
+            if name not in self._executable_tools:
+                continue
+            arguments = raw_args
+            if isinstance(raw_args, str):
+                try:
+                    arguments = json.loads(raw_args or '{}')
+                except json.JSONDecodeError:
+                    import json_repair
+                    arguments = json_repair.repair_json(raw_args, return_objects=True)
+            calls.append({'id': call_id, 'name': name, 'arguments': arguments if isinstance(arguments, dict) else {}})
+            if len(calls) == MAX_PARALLEL_KB_CALLS:
+                break
+        return calls
+
+    @staticmethod
+    def _disclosure_config(company_bot):
+        """The bot's source disclosure settings (other_params.source_disclosure), or {}."""
+        cfg = (getattr(company_bot, 'other_params', None) or {}).get(SOURCE_DISCLOSURE_PARAM)
+        return cfg if isinstance(cfg, dict) else {}
+
+    @staticmethod
+    def _line_pattern(line):
+        """A regex for one fixed disclosure line: any apostrophe, any run of spaces, the final period optional."""
+        line = (line or '').strip().rstrip('.')
+        if not line:
+            return None
+        parts = []
+        for ch in line:
+            if ch in "'’":
+                parts.append("['’]")
+            elif ch.isspace():
+                parts.append(r'\s+')
+            else:
+                parts.append(re.escape(ch))
+        return re.compile(''.join(parts).replace(r'\s+\s+', r'\s+') + r'\.?')
+
+    def _disclosure_patterns(self, company_bot):
+        """Patterns of the bot's two disclosure lines (internet, general); missing lines are left out."""
+        cfg = self._disclosure_config(company_bot)
+        lines = (cfg.get(SOURCE_DISCLOSURE_INTERNET_LINE), cfg.get(SOURCE_DISCLOSURE_GENERAL_LINE))
+        return [p for p in (self._line_pattern(line) for line in lines if isinstance(line, str)) if p]
+
+    def _disclosure_shown_earlier(self, company_bot, history):
+        """True when a bot message in the current plan's history (before this turn) already has a disclosure line.
+
+        A chat can hold more than one plan draft: the user can keep or discard an unfinished plan and start a new
+        one. With source_disclosure.new_plan_line set, the bot message asking about that switch starts a new plan,
+        so only the text after its last new-plan line counts. Without it, the whole chat history counts.
+        """
+        patterns = self._disclosure_patterns(company_bot)
+        new_plan_line = self._disclosure_config(company_bot).get(SOURCE_DISCLOSURE_NEW_PLAN_LINE)
+        new_plan = self._line_pattern(new_plan_line) if isinstance(new_plan_line, str) else None
+        shown = False
+        for msg in history or []:
+            if msg.get('role') != 'assistant' or not isinstance(msg.get('content'), str):
+                continue
+            content = msg['content']
+            if new_plan is not None:
+                switches = list(new_plan.finditer(content))
+                if switches:
+                    shown = False
+                    content = content[switches[-1].end():]
+            if any(p.search(content) for p in patterns):
+                shown = True
+        return shown
+
+    def _drop_repeated_disclosure(self, company_bot, text, history, session_id):
+        """Once per plan: remove the disclosure line from a reply when an earlier bot message of the same plan
+        already had one (see _disclosure_shown_earlier).
+
+        Only for a bot with source_disclosure.once_per_chat. The line is removed with the blank line around it,
+        so the reply keeps its content, then its closing line.
+        """
+        cfg = self._disclosure_config(company_bot)
+        if cfg.get(SOURCE_DISCLOSURE_ONCE_PER_CHAT) is not True or not isinstance(text, str) or not text:
+            return text
+        patterns = self._disclosure_patterns(company_bot)
+        if not any(p.search(text) for p in patterns) or not self._disclosure_shown_earlier(company_bot, history):
+            return text
+        cleaned = text
+        for p in patterns:
+            cleaned = p.sub('', cleaned)
+        cleaned = re.sub(r'[ \t]+\n', '\n', cleaned)
+        cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
+        logger.info(f'[tool_loop] disclosure line already shown in this chat — removed from the reply '
+                    f'session={session_id}')
+        return cleaned
+
+    def _web_searches_left(self, company_bot, turn_usage, ignore_no_evidence=False):
+        """Web searches this turn may still make (0 when a call's count could not be read).
+
+        With ignore_no_evidence, a call that showed no sign of a search at all (no count, no results, no
+        citations) does not count as unsure: the web search retry treats it as a call that did not search.
+        """
+        used = turn_usage or {}
+        unsure = used.get('web_searches_unsure', 0)
+        if ignore_no_evidence:
+            unsure -= used.get('web_calls_no_evidence', 0)
+        if unsure > 0:
+            return 0
+        return web_search_budget(company_bot) - used.get('web_searches', 0)
+
+    @staticmethod
+    def _allow_web_search_on_retry(turn_usage):
+        """Before the web search retry: calls with no sign of a search stop counting as unsure, so the retry
+        call is offered web search again (once per turn; a search whose count was lost stays unsure)."""
+        no_evidence = turn_usage.get('web_calls_no_evidence', 0)
+        turn_usage['web_searches_unsure'] = max(0, turn_usage.get('web_searches_unsure', 0) - no_evidence)
+        turn_usage['web_calls_no_evidence'] = 0
+
+    def _needs_web_search_retry(self, company_bot, text, finish_reason, use_stream, use_web_search, turn_usage,
+                                history):
+        """True when a reply uses the general-knowledge line while web search was offered and none ran.
+
+        The prompt's order is repository, then web search, then general knowledge, so the reply gets one retry
+        that asks for the search. Only for a bot with source_disclosure.search_before_general_line, a complete
+        reply that was not streamed, a provider that gets web search as a tool, searches left this turn, and no
+        disclosure line earlier in the plan (once per plan: this reply's line is removed instead).
+        """
+        cfg = self._disclosure_config(company_bot)
+        general = self._line_pattern(cfg.get(SOURCE_DISCLOSURE_GENERAL_LINE)) \
+            if isinstance(cfg.get(SOURCE_DISCLOSURE_GENERAL_LINE), str) else None
+        return bool(
+            cfg.get(SOURCE_DISCLOSURE_SEARCH_FIRST) is True
+            and general is not None
+            and not use_stream
+            and use_web_search
+            and finish_reason not in ('length', 'max_tokens')
+            and isinstance(text, str) and general.search(text)
+            and get_effective_provider_model(company_bot)[0] in RAW_WEB_SEARCH_PROVIDERS
+            and not (turn_usage or {}).get('web_searches')
+            and self._web_searches_left(company_bot, turn_usage, ignore_no_evidence=True) > 0
+            and not self._disclosure_shown_earlier(company_bot, history)
+        )
+
+    @staticmethod
+    def web_search_retry_messages(messages, text, respond_to_user_calls, thinking_blocks):
+        """The messages for the web search retry: the draft as the assistant turn, then the instruction.
+
+        A draft that called respond_to_user goes back with that call and the instruction as its tool result
+        (thinking blocks unchanged, as with every replayed tool call). A text-only draft goes back as text,
+        with the instruction as a user message.
+        """
+        calls = [c for c in (respond_to_user_calls or []) if isinstance(c, dict)]
+        if not calls:
+            return list(messages) + [
+                {'role': 'assistant', 'content': text},
+                {'role': 'user', 'content': WEB_SEARCH_RETRY_INSTRUCTION},
+            ]
+        assistant = {'role': 'assistant', 'content': text or None, 'tool_calls': []}
+        tool_results = []
+        for k, call in enumerate(calls):
+            call_id = call.get('id') or f'tu_web_retry_{k}'
+            assistant['tool_calls'].append({'id': call_id, 'type': 'function', 'function': {
+                'name': RESPOND_TO_USER_TOOL_NAME, 'arguments': call.get('arguments') or '{}'}})
+            tool_results.append({'role': 'tool', 'tool_call_id': call_id, 'name': RESPOND_TO_USER_TOOL_NAME,
+                                 'content': WEB_SEARCH_RETRY_INSTRUCTION})
+        if thinking_blocks:
+            assistant['thinking_blocks'] = thinking_blocks
+        return list(messages) + [assistant] + tool_results
 
     def is_non_llm_state(self, state_machine):
         return (
@@ -389,6 +607,7 @@ class BaseResponseHandler(ABC):
         kb_searched = False  # the KB tool ran once this turn; a repeat call gets a note, not a second search
         unoffered_answered = False  # a call to a tool that was not offered is answered once per turn
         empty_respond_to_user_retried = False
+        web_search_retried = False  # the general-knowledge line got its one web search retry this turn
         text_streamed = False  # any text of this turn already sent to the client
         # T04: ids on every call of this turn, so each gateway ledger row joins to the chat.
         turn_id = uuid.uuid4().hex[:12]
@@ -456,6 +675,10 @@ class BaseResponseHandler(ABC):
             tool_call_id = extra.pop('_tool_call_id', None) if isinstance(extra, dict) else None
             # T50: web results found in the same response as a tool call; never passed on to process_response.
             web_chunks = extra.pop('_web_chunks', None) if isinstance(extra, dict) else None
+            # Every executable call of the response (parallel search_knowledge_base calls), and the
+            # respond_to_user call as made (for the web search retry). Internal: never leave the loop.
+            parallel_calls = extra.pop('_tool_calls', None) if isinstance(extra, dict) else None
+            respond_to_user_call = extra.pop('_respond_to_user_call', None) if isinstance(extra, dict) else None
 
             if not (isinstance(response_data, dict) and 'function_call' in response_data):
                 if isinstance(extra, dict) and extra.pop('_respond_to_user_handled', False):
@@ -486,8 +709,45 @@ class BaseResponseHandler(ABC):
                             err_msg, {'_is_vernacular_error': is_vernacular} if is_vernacular else None, None,
                             turn_usage, request_ids,
                         )
+                    if not web_search_retried and self._needs_web_search_retry(
+                            company_bot, response_data, finish, use_stream, use_web_search, turn_usage, messages):
+                        web_search_retried = True
+                        call_kind = 'retry'
+                        logger.info(f'[tool_loop] general-knowledge line without web search — asking once to '
+                                    f'search session={session_id}')
+                        self._allow_web_search_on_retry(turn_usage)
+                        current_messages = self.web_search_retry_messages(
+                            current_messages, response_data, [respond_to_user_call] if respond_to_user_call else [],
+                            thinking_blocks,
+                        )
+                        continue
+                    if not use_stream:
+                        response_data = self._drop_repeated_disclosure(company_bot, response_data, messages, session_id)
                     return self._with_turn_usage(response_data, extra, finish, turn_usage, request_ids)
                 response_data, extra, finish = result
+                if not web_search_retried and self._needs_web_search_retry(
+                        company_bot, response_data, finish, use_stream, use_web_search, turn_usage, messages):
+                    web_search_retried = True
+                    call_kind = 'retry'
+                    logger.info(f'[tool_loop] general-knowledge line without web search — asking once to '
+                                f'search session={session_id}')
+                    self._allow_web_search_on_retry(turn_usage)
+                    current_messages = self.web_search_retry_messages(current_messages, response_data, [], None)
+                    continue
+                if not use_stream:
+                    response_data = self._drop_repeated_disclosure(company_bot, response_data, messages, session_id)
+                if self._needs_chips_follow_up(company_bot, current_tools, response_data, finish, use_stream):
+                    chips = self._request_chips(
+                        current_messages, response_data, company_bot=company_bot, session_id=session_id,
+                        profile_id=profile_id, tools=current_tools, turn_usage=turn_usage, request_ids=request_ids,
+                        metadata=build_call_metadata(
+                            session_id, company_bot, 'retry', turn_id=turn_id, language=language,
+                            bot_history_id=bot_history_id,
+                        ),
+                    )
+                    if chips is not None:
+                        extra = dict(extra or {})
+                        extra[QUICK_REPLY_CHIPS_KEY] = chips
                 return self._with_turn_usage(response_data, extra, finish, turn_usage, request_ids)
 
             tool_name = response_data['function_call'].get('name', '')
@@ -512,6 +772,8 @@ class BaseResponseHandler(ABC):
                     extra['_retrieved_chunks'] = retrieved_chunks
                 return self._with_turn_usage(response_data, extra, finish, turn_usage, request_ids)
 
+            # (call, result text) for every call of this response: each gets its own tool result.
+            call_results = []
             if unoffered:
                 unoffered_answered = True
                 logger.warning(f'[tool_loop] model called not-offered tool={tool_name} session={session_id}')
@@ -522,53 +784,59 @@ class BaseResponseHandler(ABC):
                     )
                 else:
                     tool_result_text = f'Tool "{tool_name}" is not available in this chat. Answer without it.'
-                new_chunks = []
-            elif tool_name == 'search_knowledge_base' and kb_searched:
-                logger.info('[tool_loop] repeated search_knowledge_base call — not run again')
-                tool_result_text = (
-                    "You already searched Saathi's material this turn. Use the results above; "
-                    'do not call search_knowledge_base again.'
-                )
-                new_chunks = []
+                call_results.append(({'id': tool_call_id, 'name': tool_name, 'arguments': arguments}, tool_result_text))
             else:
-                logger.info(f'[tool_loop] iteration={iteration} executing tool={tool_name}')
-                tool_result_text, new_chunks = self._execute_tool(
-                    tool_name=tool_name, arguments=arguments, company_bot=company_bot,
-                )
-                kb_searched = kb_searched or tool_name == 'search_knowledge_base'
-                if tool_name == 'search_knowledge_base' and not new_chunks:
-                    logger.info('[tool_loop] KB search found nothing')
-            retrieved_chunks.extend(new_chunks or [])
+                calls = parallel_calls or [{'id': tool_call_id, 'name': tool_name, 'arguments': arguments}]
+                if len(calls) > 1:
+                    logger.info(f'[tool_loop] iteration={iteration} {len(calls)} tool calls in one response')
+                kb_ran_before = kb_searched  # calls of this same response all run
+                for call in calls:
+                    if call['name'] == 'search_knowledge_base' and kb_ran_before:
+                        logger.info('[tool_loop] repeated search_knowledge_base call — not run again')
+                        tool_result_text = (
+                            "You already searched Saathi's material this turn. Use the results above; "
+                            'do not call search_knowledge_base again.'
+                        )
+                        new_chunks = []
+                    else:
+                        logger.info(f"[tool_loop] iteration={iteration} executing tool={call['name']}")
+                        tool_result_text, new_chunks = self._execute_tool(
+                            tool_name=call['name'], arguments=call['arguments'], company_bot=company_bot,
+                        )
+                        kb_searched = kb_searched or call['name'] == 'search_knowledge_base'
+                        if call['name'] == 'search_knowledge_base' and not new_chunks:
+                            logger.info('[tool_loop] KB search found nothing')
+                    retrieved_chunks.extend(new_chunks or [])
+                    call_results.append((call, tool_result_text))
             if web_chunks:
                 # Keep the web results: for the final sources, and in this tool result so the model still sees them.
                 retrieved_chunks.extend(web_chunks)
                 web_text = self._web_chunks_text(web_chunks)
-                tool_result_text = f"{tool_result_text}\n\n{self._wrap_retrieved_content(web_text, 'web')}"
+                first_call, first_text = call_results[0]
+                call_results[0] = (first_call, f"{first_text}\n\n{self._wrap_retrieved_content(web_text, 'web')}")
 
-            tool_call_id = tool_call_id or f'tool_{iteration}'
-            args_str = _json.dumps(arguments) if isinstance(arguments, dict) else (arguments or '{}')
-            assistant_turn = {
-                'role': 'assistant',
-                'content': None,
-                'tool_calls': [{
-                    'id': tool_call_id,
+            assistant_turn = {'role': 'assistant', 'content': None, 'tool_calls': []}
+            tool_messages = []
+            for k, (call, result_text) in enumerate(call_results):
+                call_id = call.get('id') or (f'tool_{iteration}' if k == 0 else f'tool_{iteration}_{k}')
+                call_args = call.get('arguments')
+                args_str = _json.dumps(call_args) if isinstance(call_args, dict) else (call_args or '{}')
+                assistant_turn['tool_calls'].append({
+                    'id': call_id,
                     'type': 'function',
-                    'function': {'name': tool_name, 'arguments': args_str},
-                }],
-            }
+                    'function': {'name': call['name'], 'arguments': args_str},
+                })
+                tool_messages.append({
+                    'role': 'tool',
+                    'tool_call_id': call_id,
+                    'name': call['name'],
+                    'content': result_text,
+                })
             if thinking_blocks:
                 assistant_turn['thinking_blocks'] = thinking_blocks
             elif other.get('thinking'):
                 logger.warning(f'[tool_loop] thinking is on but tool call {tool_name} came back with no thinking blocks session={session_id}')
-            current_messages = list(current_messages) + [
-                assistant_turn,
-                {
-                    'role': 'tool',
-                    'tool_call_id': tool_call_id,
-                    'name': tool_name,
-                    'content': tool_result_text,
-                },
-            ]
+            current_messages = list(current_messages) + [assistant_turn] + tool_messages
 
             # T50: the tool list is not changed. The executed tool stays, so the list is the same on every call.
             current_tool_choice = 'auto' if current_tools else None
@@ -588,6 +856,11 @@ class BaseResponseHandler(ABC):
             from chatbot.services.vector.vector_service import fetch_context_for_query
             query = arguments.get('query', '') if isinstance(arguments, dict) else ''
             _, retrieved_chunks = fetch_context_for_query(query=query, company_bot=company_bot)
+            web_on = getattr(company_bot, 'enable_web_search', False)
+            # The model sees e.g. `openrouter_web_search`, not `web_search`: name it when known.
+            web_name = web_search_tool_name(company_bot, get_effective_provider_model(company_bot)[0]) \
+                if web_on else None
+            web_tool = f' (the `{web_name}` tool in your tool list)' if web_name else ''
             if retrieved_chunks:
                 parts = []
                 for c in retrieved_chunks:
@@ -597,20 +870,20 @@ class BaseResponseHandler(ABC):
                     header = f'[{title}]({url})' if url else title
                     parts.append(f'Source: {header}\n{text}')
                 chunks_content = '\n\n---\n\n'.join(parts)
-                if getattr(company_bot, 'enable_web_search', False):
+                if web_on:
                     chunks_content += (
                         '\n\n---\n\n'
                         'These repository results passed the retrieval threshold, but check they actually '
                         'answer the query before using them. If they do not, web search is available as a '
-                        'fallback.'
+                        f'fallback{web_tool}.'
                     )
                 chunks_text = self._wrap_retrieved_content(chunks_content, source='repository')
             else:
-                if getattr(company_bot, 'enable_web_search', False):
+                if web_on:
                     no_result_message = (
-                        'No repository result found for this query. Use web search to answer it. If web '
-                        'search finds nothing useful either, answer from general knowledge and tell the user '
-                        "the answer is not from Saathi's material or the web."
+                        f'No repository result found for this query. Use web search to answer it{web_tool}. '
+                        'If web search finds nothing useful either, answer from general knowledge and tell the '
+                        "user the answer is not from Saathi's material or the web."
                     )
                 else:
                     no_result_message = (
@@ -699,21 +972,21 @@ class BaseResponseHandler(ABC):
             tool_calls = message.get('tool_calls') or []
             thinking_blocks = message.get('thinking_blocks')
 
-            executable_tc = next(
-                (tc for tc in tool_calls
-                 if (tc.get('function', {}).get('name') or tc.get('name', '')) in self._executable_tools),
-                None,
+            # Every executable call of this response (parallel search_knowledge_base calls), not only the first.
+            executable_calls = self._executable_calls(
+                (tc.get('id'), tc.get('function', {}).get('name') or tc.get('name', ''),
+                 tc.get('function', {}).get('arguments', '{}'))
+                for tc in tool_calls
             )
-            if executable_tc:
-                raw_args = executable_tc.get('function', {}).get('arguments', '{}')
-                arguments = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                tool_extra = {'_tool_call_id': executable_tc.get('id')}
+            if executable_calls:
+                first_call = executable_calls[0]
+                tool_extra = {'_tool_call_id': first_call['id'], '_tool_calls': executable_calls}
                 web_chunks = self._extract_citation_chunks(message)  # T50: web results of this same response
                 if web_chunks:
                     tool_extra['_web_chunks'] = web_chunks
                 if thinking_blocks:
                     tool_extra['_thinking_blocks'] = thinking_blocks
-                return {'function_call': {'name': executable_tc['function']['name'], 'arguments': arguments}}, tool_extra, 'function_call'
+                return {'function_call': {'name': first_call['name'], 'arguments': first_call['arguments']}}, tool_extra, 'function_call'
 
             # respond_to_user new format: LLM response text is in message.content; tool args are metadata only
             respond_to_user_tc = next(
@@ -748,6 +1021,11 @@ class BaseResponseHandler(ABC):
                         extra_content['_retrieved_chunks'] = all_chunks
                     if thinking_blocks:
                         extra_content['_thinking_blocks'] = thinking_blocks
+                    # The call as the model made it, for the web search retry (web_search_retry_messages).
+                    extra_content['_respond_to_user_call'] = {
+                        'id': respond_to_user_tc.get('id'),
+                        'arguments': raw_args if isinstance(raw_args, str) else json.dumps(raw_args),
+                    }
 
                     extra_content['_respond_to_user_handled'] = True
                     return content, extra_content or None, finish_reason
@@ -877,6 +1155,11 @@ class BaseResponseHandler(ABC):
                 tc = tool_calls_buffer[0]
                 raw_args = tc['arguments']
                 print(f'[stream_tool_call] name={tc["name"]} args={raw_args[:200]}')
+                if tc['name'] == 'submit_user_context':
+                    logger.info(
+                        '[onboarding_profile] step=0 LLM stream tool_call buffer_indexes=%s name=%s raw_args=%s',
+                        list(tool_calls_buffer.keys()), tc['name'], raw_args
+                    )
                 try:
                     tc_arguments = json.loads(raw_args)
                 except json.JSONDecodeError:
@@ -948,6 +1231,12 @@ class BaseResponseHandler(ABC):
                     extra_for_tool['_tool_call_id'] = tc['id'] or None
                     if thinking_blocks:
                         extra_for_tool['_thinking_blocks'] = thinking_blocks
+                if tc['name'] in self._executable_tools:
+                    # Every executable call of this response (parallel search_knowledge_base calls).
+                    extra_for_tool['_tool_calls'] = self._executable_calls(
+                        (b['id'] or None, b['name'], b['arguments'])
+                        for _, b in sorted(tool_calls_buffer.items())
+                    )
                 if unoffered:
                     extra_for_tool['_unoffered_tool'] = True
                 if citation_chunks and (tc['name'] in self._executable_tools or unoffered):
@@ -1118,9 +1407,8 @@ class BaseResponseHandler(ABC):
             self._drop_legacy_web_plugin(params)
         if not use_web_search:
             return tools, 0
-        used = turn_usage or {}
         # A call whose search count we could not read may have used any number of them: none are left.
-        left = 0 if used.get('web_searches_unsure') else web_search_budget(company_bot) - used.get('web_searches', 0)
+        left = self._web_searches_left(company_bot, turn_usage)
         tool = build_web_search_tool(company_bot, provider, left)
         if tool is None:
             return tools, 0
@@ -1181,6 +1469,9 @@ class BaseResponseHandler(ABC):
             return
         if not first_call:
             turn_usage['web_searches_unsure'] = turn_usage.get('web_searches_unsure', 0) + 1
+            # No count, no results, no citations: most likely no search (OpenRouter omits the count then).
+            # Kept apart so the web search retry can tell it from a search whose count was lost.
+            turn_usage['web_calls_no_evidence'] = turn_usage.get('web_calls_no_evidence', 0) + 1
 
     def _with_turn_usage(self, response_data, extra, finish, turn_usage, request_ids=None):
         """Return a (response, extra, finish) tuple with turn_usage and the gateway request ids injected into extra."""
@@ -1189,7 +1480,8 @@ class BaseResponseHandler(ABC):
             f"[tool_loop] web_searches={turn_usage.get('web_searches', 0)} "
             f"unsure_calls={turn_usage.get('web_searches_unsure', 0)}"
         )
-        turn_usage = {k: v for k, v in turn_usage.items() if k not in ('web_searches', 'web_searches_unsure', 'web_calls_counted')}
+        turn_usage = {k: v for k, v in turn_usage.items()
+                      if k not in ('web_searches', 'web_searches_unsure', 'web_calls_counted', 'web_calls_no_evidence')}
         if any(turn_usage.values()):
             extra = dict(extra) if isinstance(extra, dict) else {}
             extra['_usage_cost'] = dict(turn_usage)

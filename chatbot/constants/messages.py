@@ -13,6 +13,8 @@ Like constants.py, this module imports nothing from chatbot or Django.
 WS_MSG_SESSION_FORBIDDEN = 'This chat is not available. Please start a new chat.'
 # Sent instead of a bot reply if a chat request reaches the orchestrator for a chat the profile doesn't own.
 CHAT_MSG_SESSION_FORBIDDEN = 'This chat is not available.'
+# WebSocket system message (event WS_EVENT_BOT_NOT_AVAILABLE) when bot_route is not the main bot of an active flow.
+WS_MSG_BOT_NOT_AVAILABLE = 'This chat is not available. Please reload the page and try again.'
 
 # ── MIP admin: check-in rule form (chatbot/admin/mip_admin.py) ──────────────
 ADMIN_MSG_MIP_RULE_SYNC_NOTE = (

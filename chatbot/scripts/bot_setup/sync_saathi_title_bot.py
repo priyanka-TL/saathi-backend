@@ -16,7 +16,7 @@ writing (--yes answers yes), writes a before-snapshot, saves in one transaction
 and re-reads every row; any mismatch rolls everything back.
 
 Usage (from saathi-backend):
-    uv run --frozen python chatbot/scripts/bot_setup/sync_saathi_title_bot.py --company <slug> [--apply] [--yes]
+    uv run --frozen python chatbot/scripts/bot_setup/sync_saathi_title_bot.py --company <slug> [--provider anthropic] [--apply] [--yes]
 Locally (workspace root):
     ./dev.sh backend-script chatbot/scripts/bot_setup/sync_saathi_title_bot.py --company shikshalokamstaging
 """

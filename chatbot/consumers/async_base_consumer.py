@@ -4,7 +4,7 @@ import os
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
 from django.db.models import Max
-from chatbot.models import ChatSession, CompanyChat, ChatStatus, Profile, CompanyBot, CompanyBotTypeChoices
+from chatbot.models import ChatSession, CompanyChat, ChatStatus, CompanyBotTypeChoices
 from chatbot.models.company_models import CompanyStateMachine
 import logging
 import traceback
@@ -49,12 +49,13 @@ class AsyncBaseConsumer(AsyncWebsocketConsumer):
 
             if session_id:
                 await self.save_chat_session(session_id)
-                if getattr(self, 'profile_id', None) and getattr(self, 'bot_route', None):
+                # The bot the same authenticate checked (set whenever session_id is).
+                company_bot = getattr(self, 'company_bot', None)
+                if company_bot:
                     company_chat_status = await self.determine_company_chat_status_async(
                         session_id=session_id,
-                        profile_id=self.profile_id,
+                        company_bot=company_bot,
                         is_disconnected=True,
-                        route=self.bot_route
                     )
                     await self.update_last_chat_status_async(chat_status=company_chat_status)
         except Exception as e:
@@ -84,20 +85,18 @@ class AsyncBaseConsumer(AsyncWebsocketConsumer):
             generate_session_title.delay(session_id, language)
 
     @database_sync_to_async
-    def determine_company_chat_status(self, session_id, profile_id, route, is_disconnected=False):
+    def determine_company_chat_status(self, session_id, company_bot, is_disconnected=False):
+        """
+        Status for the next message of the chat. `company_bot` is the bot the socket's authenticate
+        checked; it is not looked up again by route (a route is not unique across companies).
+        """
         if not session_id:
             return None
         chat_session = ChatSession.objects.filter(session=session_id).first()
         if not chat_session:
             return None
 
-        profile = Profile.objects.filter(id=profile_id).first()
         try:
-            if profile and profile.company:
-                company_bot = CompanyBot.objects.get(company=profile.company, route=route)
-            else:
-                company_bot = CompanyBot.objects.get(route=route)
-
             existing_chats = CompanyChat.objects.filter(session=session_id)
 
             if company_bot.bot_type == CompanyBotTypeChoices.SIMPLE:
@@ -136,8 +135,8 @@ class AsyncBaseConsumer(AsyncWebsocketConsumer):
 
             return ChatStatus.PAUSED  # Default safe value
 
-    async def determine_company_chat_status_async(self, session_id, profile_id, route, is_disconnected=False):
-        return await self.determine_company_chat_status(session_id, profile_id, route, is_disconnected)
+    async def determine_company_chat_status_async(self, session_id, company_bot, is_disconnected=False):
+        return await self.determine_company_chat_status(session_id, company_bot, is_disconnected)
 
     @database_sync_to_async
     def update_last_chat_status(self, chat_status):

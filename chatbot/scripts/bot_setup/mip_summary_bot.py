@@ -36,6 +36,10 @@ To change the prompt or settings, follow these steps:
      existing row.
    - LANGUAGES, VOICES and VERNACULARS are empty: this bot is only called by
      the backend, never shown to a user.
+4. GATEWAY_MODELS: the model for each gateway provider. The sync script's
+   --provider picks one (default openrouter, as in SETTINGS: Haiku 4.5);
+   --provider anthropic writes anthropic / claude-haiku-5-5, like the other
+   Saathi bots. Nothing else changed.
 """
 
 RELEASE = '1.5.0'
@@ -173,4 +177,11 @@ SETTINGS = {
     'enable_cache': False,
     'cache_ttl': None,
     'cache_targets': [],
+}
+
+# Model per gateway provider. The sync script's --provider picks one (default openrouter, the provider in
+# SETTINGS) and writes it as gateway_provider / gateway_model.
+GATEWAY_MODELS = {
+    'openrouter': 'anthropic/claude-haiku-4.5',
+    'anthropic': 'claude-haiku-5-5',
 }
