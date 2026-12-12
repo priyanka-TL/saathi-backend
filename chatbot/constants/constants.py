@@ -123,6 +123,9 @@ MIP_FILE_DOCX = 'docx'
 # CompanyBot.other_params['mip'] (set by chatbot/scripts/bot_setup/saathi_bot.py OTHER_PARAMS).
 MIP_OTHER_PARAMS_KEY = 'mip'
 MIP_MAX_PER_CHAT_KEY = 'max_per_chat'
+MIP_ON_LIMIT_KEY = 'on_limit'                     # what suggest_new_chat does when the chat already has its MIP
+MIP_ON_LIMIT_NEW_CHAT_BUTTON = 'NEW_CHAT_BUTTON'  # the reply carries the "Start a new chat" action (default)
+MIP_ON_LIMIT_MESSAGE = 'MESSAGE'                  # text only, no action
 
 MIP_HISTORY_REASON_CREATED = 'MIP generated'            # simple_history change reason
 MIP_HISTORY_REASON_ADMIN_EDITED = 'Edited in admin'      # change reason of a superuser's admin edit
@@ -202,8 +205,10 @@ MIP_TOOL_CLAIM_COMPLETION = 'claim_mip_completion'
 MIP_TOOL_COMPLETE = 'complete_mip'
 MIP_TOOL_CLOSE = 'close_mip'
 MIP_TOOL_UPDATE_PROGRESS = 'update_mip_progress'
+MIP_TOOL_SUGGEST_NEW_CHAT = 'suggest_new_chat'
 MIP_TOOL_NAMES = frozenset({
     MIP_TOOL_SET_START_DATE, MIP_TOOL_CLAIM_COMPLETION, MIP_TOOL_COMPLETE, MIP_TOOL_CLOSE, MIP_TOOL_UPDATE_PROGRESS,
+    MIP_TOOL_SUGGEST_NEW_CHAT,
 })
 MIP_TOOL_ARG_MIP_ID = 'mip_id'
 MIP_TOOL_ARG_START_DATE = 'start_date'                  # ISO date, YYYY-MM-DD
@@ -215,6 +220,8 @@ MIP_TOOL_ARG_END_DATE_UNKNOWN = 'end_date_unknown'      # complete_mip: can't re
 MIP_TOOL_ARG_CHALLENGES = 'challenges'                  # close_mip: what got in the way, in the user's words
 MIP_TOOL_ARG_STEP_NUMBERS = 'step_numbers'              # update_mip_progress: 1-based step numbers
 MIP_TOOL_ARG_DONE = 'done'                              # update_mip_progress: true = done, false = not done
+MIP_TOOL_ARG_NEW_CHALLENGE = 'new_challenge'            # suggest_new_chat: the new request, first person
+MIP_TOOL_ARG_KNOWN_DETAILS = 'known_details'            # suggest_new_chat: details already given about it
 # The tool result's "result" values (a JSON object the model reads).
 MIP_TOOL_RESULT_SAVED = 'saved'
 MIP_TOOL_RESULT_REFUSED = 'refused'
@@ -265,10 +272,34 @@ MIP_TOOL_NEXT_STEPS_SAVED = (
     'is not completed, ask whether the whole MIP is complete, with quick_reply_chips ["Yes, it\'s complete", '
     '"Not yet"].'
 )
+MIP_TOOL_NEXT_NEW_CHAT_BUTTON = (
+    "In the chat's language, say kindly that a new plan needs a new chat, and that tapping the Start a new chat "
+    'button below this message opens it with their request and what they shared about it, so they won\'t need to '
+    'repeat it. Offer to keep working on this chat\'s plan meanwhile. Never add a chip for starting a new chat '
+    '(the button does that); other chips, such as one for refining this plan, are fine.'
+)
+MIP_TOOL_NEXT_NEW_CHAT_MESSAGE = (
+    "In the chat's language, say kindly that a new plan needs a new chat: they can start one with New chat in the "
+    "menu and describe the challenge there. Offer to keep working on this chat's plan meanwhile. Never add a chip "
+    'for starting a new chat.'
+)
 MIP_TOOL_NEXT_REFUSED = (
     "Tell the user the message in the chat's language and, if a date is needed, ask for it again in your own "
     'words; no chips (quick_reply_chips []). Nothing was saved.'
 )
+
+# The "Start a new chat" action of a suggest_new_chat reply (extra_content.action, shown as a button by
+# saathi-frontend, which sends carry_text as the new chat's first message).
+MIP_ACTION_KEY = 'action'
+MIP_ACTION_TYPE_KEY = 'type'
+MIP_ACTION_LABEL_KEY = 'label'
+MIP_ACTION_CARRY_TEXT_KEY = 'carry_text'
+MIP_ACTION_NEW_CHAT = 'NEW_CHAT'
+MIP_ACTION_LABEL_NEW_CHAT = 'Start a new chat'
+MIP_NEW_CHAT_CARRY_MAX_CHARS = 2000
+# A chip whose (English) text contains this is dropped from a reply that carries the NEW_CHAT action: the button
+# does it. Chips are written in English and translated afterwards, so one check covers every language.
+MIP_NEW_CHAT_CHIP_MARKER = 'new chat'
 
 # ── MIP check-in messages (chatbot/services/mip/check_in_messages.py) ────────
 # extra_content key of a saved check-in message: the rule code it asked (e.g. ASK_START_DATE).
@@ -298,6 +329,30 @@ MIP_DUE_CHECK_QUIET_SECONDS = 300
 # The WebSocket consumer waits this long for the chat-open check-in task before it saves and answers the
 # user's message, so the check-in comes first in the chat and in the LLM history.
 MIP_DUE_CHECK_WAIT_SECONDS = 20
+# A client that sends ?mip_check_ins=socket to the history API gets no check-in written there: the response says
+# whether one is due (mip_check_in_due) and gives the chat's newest message id (latest_message_id), and the client
+# opens the WebSocket, whose authenticate queues the check-in task. Without the parameter the API writes it (old
+# clients).
+CHAT_HISTORY_CHECK_INS_PARAM = 'mip_check_ins'
+CHAT_HISTORY_CHECK_INS_SOCKET = 'socket'
+CHAT_HISTORY_CHECK_IN_DUE_KEY = 'mip_check_in_due'
+CHAT_HISTORY_LATEST_ID_KEY = 'latest_message_id'
+# Sent to the socket when the check-in task ends (also when it sent nothing or failed), so the client stops showing
+# that a check-in is coming: {"source": "system", "error": false, "event": ..., "count": n}. The task sends it
+# through the channel layer with its own message type, handled by AsyncBaseConsumer.mip_check_ins_done.
+WS_EVENT_MIP_CHECK_INS_DONE = 'mip_check_ins_done'
+WS_CHANNEL_TYPE_MIP_CHECK_INS_DONE = 'mip.check_ins_done'
+# The check-in task logs a warning when it waited longer than this in the Celery queue, and sends nothing (claims
+# nothing, so the check-in stays due for the next opening) when it waited longer than the max: by then the client
+# has stopped waiting for it, and it would land in the conversation the user started meanwhile.
+MIP_CHECK_IN_QUEUE_WAIT_WARN_SECONDS = 5
+MIP_CHECK_IN_MAX_QUEUE_WAIT_SECONDS = 20
+# A check-in claimed less than this long ago whose message is not saved yet is being written by another socket's task
+# (a second tab, or the page before a reload). The history API then still says the chat is due, and that client's
+# task waits for the message (checking every MIP_CHECK_IN_WRITING_POLL_SECONDS) and counts it in its done frame, so
+# the client loads it. Long enough for the writer's timeout, the translation and the save.
+MIP_CHECK_IN_WRITING_SECONDS = 25
+MIP_CHECK_IN_WRITING_POLL_SECONDS = 0.5
 
 # ── MIP admin (chatbot/admin/mip_admin.py, chatbot/filter/mip_filters.py) ────
 MIP_ADMIN_EXPORT_FILENAME = 'mips.xlsx'

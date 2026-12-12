@@ -4,6 +4,7 @@ import os
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
 from django.db.models import Max
+from chatbot.constants.constants import WS_EVENT_MIP_CHECK_INS_DONE
 from chatbot.models import ChatSession, CompanyChat, ChatStatus, CompanyBotTypeChoices
 from chatbot.models.company_models import CompanyStateMachine
 import logging
@@ -75,6 +76,20 @@ class AsyncBaseConsumer(AsyncWebsocketConsumer):
         self.last_activity = asyncio.get_running_loop().time()
         text = event["text"]
         await self.send(text_data=json.dumps({"text": text}))
+
+    async def mip_check_ins_done(self, event):
+        """
+        The chat-open MIP check-in task has ended (channel type WS_CHANNEL_TYPE_MIP_CHECK_INS_DONE, sent
+        by services/mip/delivery.send_check_ins_done). Sent as a top-level system frame, like idle_timeout,
+        not inside "text": clients that don't know the event ignore it.
+        """
+        self.last_activity = asyncio.get_running_loop().time()
+        await self.send(text_data=json.dumps({
+            "source": "system",
+            "error": False,
+            "event": WS_EVENT_MIP_CHECK_INS_DONE,
+            "count": event.get("count", 0),
+        }))
 
     @database_sync_to_async
     def save_chat_session(self, session_id):

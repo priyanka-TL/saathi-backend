@@ -83,6 +83,13 @@ an existing row inactive (never deletes it) and never creates one.
 5. Completion (engine only, no rule data change): ASK_END_DATE re-asks
    daily from the day after the claim, no longer only after the planned end.
    A closed MIP is asked nothing, even after a claim.
+6. Product wording for the end and after-end check-ins (message_template
+   only; chips, schedule and priority unchanged, WEEKLY_CHECK_IN still every
+   3 days):
+   - END_CHECK_IN: "Your {title} MIP has reached its planned end. Have you
+     completed it?"
+   - WEEKLY_CHECK_IN: "How is your {title} MIP going? Are you still working
+     on it?"
 """
 
 FLOW_ROUTE = 'saathi'
@@ -133,14 +140,13 @@ RULES = [
     _rule(
         'END_CHECK_IN', 'End date check-in', 'START_DATE_SET', 'PERCENT_OF_TIMELINE',
         percent_of_timeline=100, max_asks=1, priority=20,
-        message_template='Your MIP on {title} has reached its planned end date. Have you completed it?',
+        message_template='Your {title} MIP has reached its planned end. Have you completed it?',
         quick_reply_chips=["Yes, I've completed it", 'Not yet'],
     ),
     _rule(
         'WEEKLY_CHECK_IN', 'Completion follow-up', 'TIMELINE_ENDED', 'EVERY_N_DAYS',
         every_n_days=3, max_asks=None, priority=20,
-        message_template='Your MIP on {title} has passed its planned end date. Have you completed it, '
-                         'or are you still working on it?',
+        message_template='How is your {title} MIP going? Are you still working on it?',
         quick_reply_chips=_PROGRESS_CHIPS,
     ),
     _rule(

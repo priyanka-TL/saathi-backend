@@ -66,12 +66,25 @@
   only the step's status changes. When every step is done, Saathi asks whether the MIP is complete.
 - **MIP check-ins when a chat opens**: when the user opens a chat whose MIP has a
   check-in due, Saathi sends it in the chat language with the rule's chips and saves it
-  in the chat. The engine then schedules the next check-in. It runs when the
-  frontend loads the chat's history (`GET /api/companychat/?session=`) and after the
-  WebSocket `authenticate` of an existing chat (Celery task
-  `mip_tasks.send_due_mip_messages`). Each MIP is asked at most once a day.
+  in the chat. The engine then schedules the next check-in. Each MIP is asked at most
+  once a day, and never while the chat is mid-conversation (latest message under 5 minutes old).
   Report check-ins (`REPORT_REMINDER`, `REPORT_CONTINUE`) are not sent while
   `MIP_SEND_STORY_CHECK_INS` is off.
+  - **Delivery:** over the WebSocket. The WebSocket `authenticate` of an existing chat queues the
+    Celery task `mip_tasks.send_due_mip_messages`, which sends the check-in, then a top-level frame
+    `{"source": "system", "error": false, "event": "mip_check_ins_done", "count": n}` (also when it
+    sent nothing or failed). The user's first message on that socket waits for the task (at most 20 s).
+  - **History API:** the frontend asks `GET /api/companychat/?session=<id>&mip_check_ins=socket`. The
+    API then writes nothing and adds `mip_check_in_due` (bool) and `latest_message_id` to the response;
+    when a check-in is due the frontend opens the socket to receive it. Without the parameter (older
+    frontends) the API writes the due check-in before it returns the history, as before.
+  - **Second tab or reload while it is being written:** a check-in claimed in the last 25 s and not saved
+    yet still makes `mip_check_in_due` true. That client's task claims nothing, waits for the message
+    and counts it in its done frame; the frontend then loads it from the history API.
+  - **Logs and limits:** each task logs `[mip] check-in task chat <id>: queue wait X s, ran Y s, saved N`
+    (a warning when the queue wait is over 5 s). A task that waited over 20 s in the queue sends nothing
+    and leaves the check-in due for the next opening. No retries. Deploy the backend web and Celery
+    workers from the same release: the done frame needs the new consumer handler.
 - **Bot configuration in code**: the five Saathi bots (title, MIP summary,
   MIP check-in writer, profile, saathi) are now set up from `chatbot/scripts/bot_setup/`, one script
   per bot, covering prompt, tools, settings, languages, voices, vernaculars,

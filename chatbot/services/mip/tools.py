@@ -12,6 +12,10 @@ chatbot/scripts/bot_setup/saathi_bot.py TOOL_CONTEXT.
   The tag becomes Completed.
 - close_mip {mip_id, challenges}: the user can't complete it; completion.close_mip. The tag goes.
 - update_mip_progress {mip_id, step_numbers, done}: marks steps done or not done; completion.update_steps.
+- suggest_new_chat {new_challenge, known_details?}: the user wants a new challenge or plan in a chat that
+  already has its MIP. Nothing is saved. With other_params.mip.on_limit NEW_CHAT_BUTTON (the default) the reply
+  gets extra_content.action {type: NEW_CHAT, label, carry_text}: saathi-frontend shows a "Start a new chat"
+  button that opens a new chat and sends carry_text (the request plus those details) as its first message.
 
 Every tool checks first that the chat belongs to the signed-in profile and the MIP to the chat; the
 model's mip_id is never trusted on its own. Without a mip_id, the chat's latest MIP is used (one MIP per
@@ -25,14 +29,18 @@ from typing import NamedTuple
 from django.utils import timezone
 
 from chatbot.constants.constants import (
-    LOGGER_NAME, MIP_TOOL_ARG_CHALLENGES, MIP_TOOL_ARG_DONE, MIP_TOOL_ARG_END_DATE, MIP_TOOL_ARG_END_DATE_UNKNOWN,
+    LOGGER_NAME, MIP_ACTION_CARRY_TEXT_KEY, MIP_ACTION_KEY, MIP_ACTION_LABEL_KEY, MIP_ACTION_LABEL_NEW_CHAT,
+    MIP_ACTION_NEW_CHAT, MIP_ACTION_TYPE_KEY, MIP_NEW_CHAT_CARRY_MAX_CHARS, MIP_ON_LIMIT_MESSAGE,
+    MIP_TOOL_ARG_CHALLENGES, MIP_TOOL_ARG_DONE, MIP_TOOL_ARG_END_DATE, MIP_TOOL_ARG_END_DATE_UNKNOWN,
     MIP_TOOL_ARG_MIP_ID, MIP_TOOL_ARG_NO_USABLE_DATE, MIP_TOOL_ARG_START_DATE, MIP_TOOL_ARG_START_DATE_UNKNOWN,
-    MIP_TOOL_ARG_STEP_NUMBERS, MIP_TOOL_ARG_WITHDRAW, MIP_TOOL_CLAIM_COMPLETION, MIP_TOOL_CLOSE, MIP_TOOL_COMPLETE,
+    MIP_TOOL_ARG_KNOWN_DETAILS, MIP_TOOL_ARG_NEW_CHALLENGE, MIP_TOOL_ARG_STEP_NUMBERS, MIP_TOOL_ARG_WITHDRAW, MIP_TOOL_CLAIM_COMPLETION, MIP_TOOL_CLOSE, MIP_TOOL_COMPLETE,
     MIP_TOOL_NAMES, MIP_TOOL_NEXT_CLAIM_ASK_END_DATE, MIP_TOOL_NEXT_CLAIM_ASK_START_DATE,
-    MIP_TOOL_NEXT_CLAIM_WITHDRAWN, MIP_TOOL_NEXT_CLOSED, MIP_TOOL_NEXT_COMPLETED, MIP_TOOL_NEXT_NOT_SAVED,
+    MIP_TOOL_NEXT_CLAIM_WITHDRAWN, MIP_TOOL_NEXT_CLOSED, MIP_TOOL_NEXT_COMPLETED, MIP_TOOL_NEXT_NEW_CHAT_BUTTON,
+    MIP_TOOL_NEXT_NEW_CHAT_MESSAGE, MIP_TOOL_NEXT_NOT_SAVED,
     MIP_TOOL_NEXT_REFUSED, MIP_TOOL_NEXT_START_DATE_REFUSED, MIP_TOOL_NEXT_START_DATE_SAVED,
     MIP_TOOL_NEXT_START_DATE_SAVED_BEFORE_COMPLETION, MIP_TOOL_NEXT_STEPS_SAVED, MIP_TOOL_RESULT_ERROR,
-    MIP_TOOL_RESULT_REFUSED, MIP_TOOL_RESULT_SAVED, MIP_TOOL_SET_START_DATE, MIP_TOOL_UPDATE_PROGRESS,
+    MIP_TOOL_RESULT_REFUSED, MIP_TOOL_RESULT_SAVED, MIP_TOOL_SET_START_DATE, MIP_TOOL_SUGGEST_NEW_CHAT,
+    MIP_TOOL_UPDATE_PROGRESS,
 )
 from chatbot.constants.messages import (
     MIP_MSG_START_DATE_CHANGED, MIP_MSG_START_DATE_DEFAULTED, MIP_MSG_START_DATE_SET,
@@ -60,8 +68,11 @@ def is_mip_tool(name):
     return name in MIP_TOOL_NAMES
 
 
-def execute_mip_tool(name, arguments, *, session_id, profile_id, today=None):
-    """Run one MIP tool call for this chat and profile; returns a MipToolResult."""
+def execute_mip_tool(name, arguments, *, session_id, profile_id, today=None, on_limit=None):
+    """Run one MIP tool call for this chat and profile; returns a MipToolResult.
+
+    `on_limit` is the bot's other_params.mip.on_limit, read by suggest_new_chat only.
+    """
     arguments = arguments if isinstance(arguments, dict) else {}
     try:
         mip, problem = _mip_for_chat(session_id, profile_id, arguments.get(MIP_TOOL_ARG_MIP_ID))
@@ -69,6 +80,8 @@ def execute_mip_tool(name, arguments, *, session_id, profile_id, today=None):
             logger.warning('[mip] tool %s refused for session %s profile %s: %s', name, session_id, profile_id,
                            problem)
             return MipToolResult(_result(MIP_TOOL_RESULT_REFUSED, message=problem, next=MIP_TOOL_NEXT_NOT_SAVED), {})
+        if name == MIP_TOOL_SUGGEST_NEW_CHAT:
+            return _suggest_new_chat(mip, arguments, on_limit)
         handler = _HANDLERS.get(name)
         if handler is not None:
             return handler(mip, arguments, session_id, today or timezone.localdate())
@@ -177,6 +190,38 @@ def _update_progress(mip, arguments, session_id, today):
         all_done=result.total > 0 and result.done == result.total,
         mip_completed=result.mip.status == MipStatus.COMPLETED, next=MIP_TOOL_NEXT_STEPS_SAVED,
     ), {})
+
+
+def _suggest_new_chat(mip, arguments, on_limit):
+    """The one-MIP-per-chat reply: nothing is saved; the reply carries the NEW_CHAT action unless on_limit is
+    MESSAGE or there is no request to carry."""
+    carry_text = _carry_text(arguments.get(MIP_TOOL_ARG_NEW_CHALLENGE), arguments.get(MIP_TOOL_ARG_KNOWN_DETAILS))
+    if on_limit == MIP_ON_LIMIT_MESSAGE or not carry_text:
+        return MipToolResult(_result(MIP_TOOL_RESULT_SAVED, mip_id=mip.pk, new_chat_button=False,
+                                     next=MIP_TOOL_NEXT_NEW_CHAT_MESSAGE), {})
+    action = {
+        MIP_ACTION_TYPE_KEY: MIP_ACTION_NEW_CHAT,
+        MIP_ACTION_LABEL_KEY: MIP_ACTION_LABEL_NEW_CHAT,
+        MIP_ACTION_CARRY_TEXT_KEY: carry_text,
+    }
+    return MipToolResult(_result(MIP_TOOL_RESULT_SAVED, mip_id=mip.pk, new_chat_button=True,
+                                 next=MIP_TOOL_NEXT_NEW_CHAT_BUTTON), {MIP_ACTION_KEY: action})
+
+
+def _carry_text(new_challenge, known_details):
+    """The new chat's first message: the request, then a blank line and the details (blank parts dropped)."""
+    request = new_challenge.strip() if isinstance(new_challenge, str) else ''
+    if not request:
+        return ''
+    details = known_details.strip() if isinstance(known_details, str) else ''
+    if details and _plain(details) in _plain(request):
+        details = ''   # the model already put the details in the request: don't repeat them
+    text = f'{request}\n\n{details}' if details else request
+    return text[:MIP_NEW_CHAT_CARRY_MAX_CHARS].strip()
+
+
+def _plain(text):
+    return ' '.join(text.split()).casefold()
 
 
 def _refused(mip, result):

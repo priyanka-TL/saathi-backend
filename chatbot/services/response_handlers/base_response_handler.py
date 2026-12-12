@@ -5,8 +5,9 @@ from django.db import transaction
 from chatbot.celery_tasks.common_chat_tasks import save_in_company_db
 from chatbot.celery_tasks.handle_message import translate_and_send_message
 from chatbot.constants.constants import (
-    CHIPS_FOLLOW_UP_INSTRUCTION, EXTRA_CONTENT_KEY, FINISH_REASON_STOP, MAX_PARALLEL_KB_CALLS, MIP_TOOL_NAMES,
-    OPENROUTER_WEB_SEARCH_TOOL_NAME,
+    CHIPS_FOLLOW_UP_INSTRUCTION, EXTRA_CONTENT_KEY, FINISH_REASON_STOP, MAX_PARALLEL_KB_CALLS, MIP_ACTION_KEY,
+    MIP_ACTION_NEW_CHAT, MIP_ACTION_TYPE_KEY, MIP_NEW_CHAT_CHIP_MARKER, MIP_ON_LIMIT_KEY, MIP_OTHER_PARAMS_KEY,
+    MIP_TOOL_NAMES, OPENROUTER_WEB_SEARCH_TOOL_NAME,
     QUICK_REPLY_CHIPS_KEY, REQUIRE_RESPOND_TO_USER_PARAM, RESPOND_TO_USER_TOOL_NAME, SOURCE_DISCLOSURE_GENERAL_LINE,
     SOURCE_DISCLOSURE_INTERNET_LINE, SOURCE_DISCLOSURE_NEW_PLAN_LINE, SOURCE_DISCLOSURE_ONCE_PER_CHAT,
     SOURCE_DISCLOSURE_PARAM, SOURCE_DISCLOSURE_SEARCH_FIRST, WEB_SEARCH_RETRY_INSTRUCTION, WEB_SEARCH_TOOL_NAME,
@@ -868,7 +869,10 @@ class BaseResponseHandler(ABC):
         """
         if tool_name in MIP_TOOL_NAMES:
             from chatbot.services.mip.tools import execute_mip_tool
-            result = execute_mip_tool(tool_name, arguments, session_id=session_id, profile_id=profile_id)
+            mip_params = (getattr(company_bot, 'other_params', None) or {}).get(MIP_OTHER_PARAMS_KEY)
+            on_limit = mip_params.get(MIP_ON_LIMIT_KEY) if isinstance(mip_params, dict) else None
+            result = execute_mip_tool(tool_name, arguments, session_id=session_id, profile_id=profile_id,
+                                      on_limit=on_limit)
             if result.extra and turn_extra is not None:
                 turn_extra.update(result.extra)
             logger.info(f'[tool_loop] {tool_name} session={session_id}: {result.text[:300]}')
@@ -1215,6 +1219,7 @@ class BaseResponseHandler(ABC):
 
                     if content:
                         extra_content.update(turn_extra or {})
+                        extra_content = self._without_new_chat_chip(extra_content)
                         # Text was streamed token-by-token; save to DB and send stop chunk with chips
                         save_in_company_db(
                             session_id=session_id, profile_id=profile_id, initiated_by='AI',
@@ -1513,6 +1518,7 @@ class BaseResponseHandler(ABC):
         extra_content (`turn_extra`) injected into extra."""
         if turn_extra:
             extra = {**(extra if isinstance(extra, dict) else {}), **turn_extra}
+            extra = self._without_new_chat_chip(extra)
         # print, like the other [tool_loop] lines: logger.info is below the worker's log level.
         print(
             f"[tool_loop] web_searches={turn_usage.get('web_searches', 0)} "
@@ -1527,6 +1533,22 @@ class BaseResponseHandler(ABC):
             extra = dict(extra) if isinstance(extra, dict) else {}
             extra['_llm_request_ids'] = list(request_ids)
         return response_data, extra or None, finish
+
+    @staticmethod
+    def _without_new_chat_chip(extra):
+        """A reply carrying the NEW_CHAT action (suggest_new_chat) shows a "Start a new chat" button: drop any
+        chip that would do the same, keep the other chips."""
+        action = extra.get(MIP_ACTION_KEY)
+        chips = extra.get(QUICK_REPLY_CHIPS_KEY)
+        if not isinstance(action, dict) or action.get(MIP_ACTION_TYPE_KEY) != MIP_ACTION_NEW_CHAT \
+                or not isinstance(chips, list):
+            return extra
+        kept = [chip for chip in chips
+                if not (isinstance(chip, str) and MIP_NEW_CHAT_CHIP_MARKER in ' '.join(chip.split()).casefold())]
+        if len(kept) == len(chips):
+            return extra
+        logger.info(f'[tool_loop] dropped {len(chips) - len(kept)} new-chat chip(s) from a NEW_CHAT reply')
+        return {**extra, QUICK_REPLY_CHIPS_KEY: kept}
 
     def _accumulate_usage(self, accumulator, usage_cost):
         """Add a single call's usage_cost into a running accumulator dict."""

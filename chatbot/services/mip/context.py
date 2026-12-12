@@ -25,7 +25,7 @@ logger = logging.getLogger(LOGGER_NAME)
 _HEADER = ('CURRENT MIP IN THIS CHAT (Saathi\'s saved record: use these facts and never guess them; '
            'work out every date from "today" below)')
 _ONE_MIP_LINE = ('- this chat already has its MIP: a new challenge or a new plan needs a new chat '
-                 '(the context of this chat does not carry over)')
+                 '(call suggest_new_chat: its button starts one with the request and what the user said about it)')
 
 
 def mip_context_block(session_id, *, today=None):

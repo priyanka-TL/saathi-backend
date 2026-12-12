@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import time
 from django.conf import settings
 from django.db import transaction
 from chatbot.celery_tasks.common_chat_tasks import save_in_company_db
@@ -69,10 +70,12 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
     def queue_due_check_ins(self):
         """
         BE-05: queue the task that sends this chat's due MIP check-ins to this socket
-        (chatbot/services/mip/due_check_ins.py). Returns its AsyncResult, or None if it could not be queued.
+        (chatbot/services/mip/due_check_ins.py), with the time it was queued so the task can log its queue
+        wait. Returns its AsyncResult, or None if it could not be queued.
         """
         try:
-            return send_due_mip_messages.delay(self.session_id, self.channel_name, self.route)
+            return send_due_mip_messages.delay(self.session_id, self.channel_name, self.route,
+                                               queued_at=time.time())
         except Exception:
             logger.exception('[mip] queueing the due check-ins of chat %s failed', self.session_id)
             return None
@@ -211,6 +214,9 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
                     )
                     await self.update_session_status(chat_status=company_chat_status)
                     self.due_check_in_task = self.queue_due_check_ins()
+                    if self.due_check_in_task is None:
+                        # Not queued (broker down): tell the client now that no check-in is coming.
+                        await self.mip_check_ins_done({"count": 0})
             else:
                 # Validate that user is authenticated before processing messages
                 if not self.session_id or not self.bot_route:
