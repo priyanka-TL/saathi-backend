@@ -63,13 +63,24 @@ MIP_MSG_COMPLETION_NO_START_DATE = 'I need the day you started this MIP before I
 MIP_MSG_END_DATE_INVALID = "That doesn't look like a completion date I can use."
 MIP_MSG_END_DATE_FUTURE = "The completion date can't be after today."
 MIP_MSG_END_DATE_BEFORE_START = "The completion date can't be before {start_date}, the day this MIP started."
+MIP_MSG_END_DATE_BEFORE_CREATION = "The completion date can't be before {created_on}, the day this MIP was made."
 MIP_MSG_CLOSE_ALREADY_CLOSED = 'This MIP is already closed as not completed.'
 MIP_MSG_CLOSE_NO_CHALLENGES = 'Please share what got in the way before I close this MIP.'
 MIP_MSG_STEP_UNKNOWN = "This plan has no step {steps}. It has steps 1 to {count}."
+MIP_MSG_COMPLETION_NOT_CLAIMED = "This MIP isn't marked as complete yet."
+# The congratulation the bot relays once complete_mip saved the completion date: the day the user gave, or (they
+# don't remember it) the day they said it was complete.
+MIP_MSG_COMPLETED = "Congratulations on completing your {title} MIP on {end_date}! That's a great achievement."
+MIP_MSG_COMPLETED_REPORTED_DAY = ("Congratulations on completing your {title} MIP! I've saved {end_date}, the day you "
+                                  'told me it was complete, as its completion date.')
+# ── MIP check-ins: the completion-date question used when the rule's template can't be used, e.g. it names
+# {end_date}, which is never saved while this is asked (chatbot/services/mip/check_in_messages.py) ──
+MIP_MSG_CHECK_IN_END_DATE_QUESTION = 'When did you complete your {title} MIP? An approximate date is fine.'
 # ── MIP bot tools: results the bot gets when a tool can't run (chatbot/services/mip/tools.py) ──
 MIP_MSG_TOOL_NOT_ALLOWED = "This chat can't change that MIP."
 MIP_MSG_TOOL_NO_MIP = 'This chat has no MIP yet.'
 MIP_MSG_TOOL_FAILED = "The change couldn't be saved. Tell the user something went wrong and to try again later."
+MIP_MSG_TOOL_NEEDS_USER_REPLY = "Not saved: this needs the user's own confirmation in their next message."
 ADMIN_MSG_MIP_RULE_BROKEN_PLACEHOLDER = 'The message has a broken placeholder: {error}.'
 ADMIN_MSG_MIP_RULE_UNKNOWN_PLACEHOLDER = 'Placeholders {unknown} are not allowed. Use only {allowed}.'
 ADMIN_MSG_MIP_RULE_CHIPS = 'Quick-reply chips must be a list of non-empty strings, e.g. ["Yes", "Not yet"].'

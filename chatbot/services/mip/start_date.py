@@ -20,7 +20,7 @@ question due today). One save, with the history reason "user set start date" (fi
 "user changed start date" or "start date defaulted to creation date". The end date is never touched here.
 """
 import logging
-from datetime import date, datetime
+from datetime import date
 from typing import NamedTuple
 
 from django.db import transaction
@@ -37,6 +37,7 @@ from chatbot.constants.messages import (
 from chatbot.models import Mip
 from chatbot.models.enums import MipStatus
 from chatbot.services.mip import check_in_engine
+from chatbot.services.mip.common import created_day, format_day, locked_mip, parse_iso_date
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -58,27 +59,13 @@ class StartDateResult(NamedTuple):
     attempts_left: int | None = None    # refused while no start date is saved: attempts before the default
 
 
-def parse_start_date(value):
-    """A date from a date or an ISO 'YYYY-MM-DD' string; None when it isn't one."""
-    if isinstance(value, datetime):
-        return None
-    if isinstance(value, date):
-        return value
-    if isinstance(value, str):
-        try:
-            return date.fromisoformat(value.strip())
-        except ValueError:
-            return None
-    return None
-
-
 def check_start_date(*, status, start_date, start_date_unknown, created_on):
     """Why this start date is refused (a MIP_START_DATE_REFUSED_* code), or None when it is accepted."""
     if status == MipStatus.COMPLETED:
         return MIP_START_DATE_REFUSED_COMPLETED
     if start_date_unknown:
         return None
-    day = parse_start_date(start_date)
+    day = parse_iso_date(start_date)
     if day is None:
         return MIP_START_DATE_REFUSED_INVALID
     if day < created_on:
@@ -91,11 +78,6 @@ def refusal_message(reason, *, created_on):
     return _REFUSAL_MESSAGES[reason].format(created_on=format_day(created_on))
 
 
-def format_day(value):
-    """A date written out in full, e.g. '9 December 2026'."""
-    return f'{value.day} {value:%B %Y}'
-
-
 def save_start_date(mip_id, *, start_date=None, start_date_unknown=False, no_usable_date=False, today=None):
     """
     Save the MIP's start date and work out its next question; returns a StartDateResult.
@@ -104,10 +86,8 @@ def save_start_date(mip_id, *, start_date=None, start_date_unknown=False, no_usa
     now = timezone.now()
     today = today or timezone.localdate()
     with transaction.atomic():
-        mip = (Mip.objects.select_for_update(of=('self',))
-               .select_related('chat_session', 'details', 'next_check_in_rule')
-               .get(pk=mip_id))
-        created_on = timezone.localtime(mip.created_at).date()
+        mip = locked_mip(mip_id)
+        created_on = created_day(mip)
         previous = mip.start_date
         reason = check_start_date(status=mip.status, start_date=None if no_usable_date else start_date,
                                   start_date_unknown=start_date_unknown and not no_usable_date,
@@ -127,7 +107,7 @@ def save_start_date(mip_id, *, start_date=None, start_date_unknown=False, no_usa
                 return StartDateResult(None, reason, attempts_left=left)
             new_start, history_reason, defaulted = created_on, MIP_HISTORY_REASON_START_DATE_DEFAULTED, True
         else:
-            new_start = created_on if start_date_unknown else parse_start_date(start_date)
+            new_start = created_on if start_date_unknown else parse_iso_date(start_date)
             if previous == new_start:
                 return StartDateResult(mip, previous_start=previous)
             history_reason = MIP_HISTORY_REASON_START_DATE_SET if previous is None \

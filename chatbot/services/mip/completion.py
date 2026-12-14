@@ -9,13 +9,15 @@ checks the change, saves once with its history reason and works out the next che
   day is kept). The status doesn't change: a started MIP is then asked only its completion date
   (ASK_END_DATE, daily from the next day), a MIP with no start date its start date first, and a
   closed one nothing. `withdraw` (not complete after all) clears the day while no end date is given.
-- complete_mip: the confirmed completion date. It must be today or earlier and not before the start
-  date, and the MIP needs a start date first. "Don't remember" uses the day completion was reported
-  (else today). COMPLETED + end_date: nothing about the MIP changes any more, and every tracking
-  check-in stops (the next question is the report reminder, sent only when MIP_SEND_STORY_CHECK_INS
-  is on). A closed MIP can still be completed; its closure notes are kept.
+- complete_mip: the completion date, saved in one step (no confirmation question). It must be today or
+  earlier and not before the day the MIP was made or its start date, and the MIP needs a start date
+  first. With require_claim (the bot tool always sets it) it also needs the user's completion claim.
+  "Don't remember" uses the day completion was reported (else today). COMPLETED + end_date: nothing
+  about the MIP changes any more, and every tracking check-in stops (the next question is the report
+  reminder, sent only when MIP_SEND_STORY_CHECK_INS is on). A closed MIP can still be completed; its
+  closure notes are kept.
 - close_mip: the user can't complete it. CLOSED + the challenges they described (closure_notes);
-  no check-ins at all.
+  no check-ins at all. An earlier completion claim is cleared, so completing it later needs a new claim.
 - update_steps: marks action steps done or not done (MipDetails.action_steps[i].status); a step's text
   never changes here. Refused once the end date is given.
 """
@@ -26,22 +28,24 @@ from django.db import transaction
 from django.utils import timezone
 
 from chatbot.constants.constants import (
-    LOGGER_NAME, MIP_COMPLETION_REFUSED_BEFORE_START, MIP_COMPLETION_REFUSED_CLOSED,
+    LOGGER_NAME, MIP_COMPLETION_REFUSED_BEFORE_CREATION, MIP_COMPLETION_REFUSED_BEFORE_START,
+    MIP_COMPLETION_REFUSED_CLOSED,
     MIP_COMPLETION_REFUSED_COMPLETED, MIP_COMPLETION_REFUSED_FUTURE, MIP_COMPLETION_REFUSED_INVALID,
-    MIP_COMPLETION_REFUSED_NO_CHALLENGES, MIP_COMPLETION_REFUSED_NO_START_DATE, MIP_COMPLETION_REFUSED_UNKNOWN_STEP,
-    MIP_HISTORY_REASON_CLOSED, MIP_HISTORY_REASON_COMPLETED, MIP_HISTORY_REASON_COMPLETION_CLAIMED,
-    MIP_HISTORY_REASON_COMPLETION_WITHDRAWN, MIP_HISTORY_REASON_STEPS_UPDATED, MIP_STEP_STATUS,
-    MIP_STEP_STATUS_COMPLETED, MIP_STEP_STATUS_PENDING,
+    MIP_COMPLETION_REFUSED_NO_CHALLENGES, MIP_COMPLETION_REFUSED_NO_START_DATE, MIP_COMPLETION_REFUSED_NOT_CLAIMED,
+    MIP_COMPLETION_REFUSED_UNKNOWN_STEP, MIP_HISTORY_REASON_CLOSED, MIP_HISTORY_REASON_COMPLETED,
+    MIP_HISTORY_REASON_COMPLETION_CLAIMED, MIP_HISTORY_REASON_COMPLETION_WITHDRAWN,
+    MIP_HISTORY_REASON_STEPS_UPDATED, MIP_STEP_STATUS, MIP_STEP_STATUS_COMPLETED, MIP_STEP_STATUS_PENDING,
 )
 from chatbot.constants.messages import (
     MIP_MSG_CLOSE_ALREADY_CLOSED, MIP_MSG_CLOSE_NO_CHALLENGES, MIP_MSG_COMPLETION_COMPLETED,
-    MIP_MSG_COMPLETION_NO_START_DATE, MIP_MSG_END_DATE_BEFORE_START, MIP_MSG_END_DATE_FUTURE, MIP_MSG_END_DATE_INVALID,
+    MIP_MSG_COMPLETION_NO_START_DATE, MIP_MSG_COMPLETION_NOT_CLAIMED, MIP_MSG_END_DATE_BEFORE_CREATION,
+    MIP_MSG_END_DATE_BEFORE_START, MIP_MSG_END_DATE_FUTURE, MIP_MSG_END_DATE_INVALID,
     MIP_MSG_STEP_UNKNOWN,
 )
 from chatbot.models import Mip
 from chatbot.models.enums import MipStatus
 from chatbot.services.mip import check_in_engine
-from chatbot.services.mip.start_date import format_day, parse_start_date
+from chatbot.services.mip.common import created_day, format_day, locked_mip, parse_iso_date
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -51,9 +55,11 @@ _REFUSAL_MESSAGES = {
     MIP_COMPLETION_REFUSED_INVALID: MIP_MSG_END_DATE_INVALID,
     MIP_COMPLETION_REFUSED_FUTURE: MIP_MSG_END_DATE_FUTURE,
     MIP_COMPLETION_REFUSED_BEFORE_START: MIP_MSG_END_DATE_BEFORE_START,
+    MIP_COMPLETION_REFUSED_BEFORE_CREATION: MIP_MSG_END_DATE_BEFORE_CREATION,
     MIP_COMPLETION_REFUSED_CLOSED: MIP_MSG_CLOSE_ALREADY_CLOSED,
     MIP_COMPLETION_REFUSED_NO_CHALLENGES: MIP_MSG_CLOSE_NO_CHALLENGES,
     MIP_COMPLETION_REFUSED_UNKNOWN_STEP: MIP_MSG_STEP_UNKNOWN,
+    MIP_COMPLETION_REFUSED_NOT_CLAIMED: MIP_MSG_COMPLETION_NOT_CLAIMED,
 }
 
 
@@ -73,18 +79,13 @@ class StepsResult(NamedTuple):
     total: int = 0               # steps in the plan
 
 
-def _locked_mip(mip_id):
-    return (Mip.objects.select_for_update(of=('self',))
-            .select_related('chat_session', 'details', 'next_check_in_rule')
-            .get(pk=mip_id))
-
-
 def _refusal(reason, mip, action, **fields):
     """A refused change: logged, with the English reply for the bot."""
     logger.info('[mip] %s for MIP %s refused: %s', action, mip.pk, reason)
     message = _REFUSAL_MESSAGES[reason].format(
         end_date=format_day(mip.end_date) if mip.end_date else '',
-        start_date=format_day(mip.start_date) if mip.start_date else '', **fields)
+        start_date=format_day(mip.start_date) if mip.start_date else '',
+        created_on=format_day(created_day(mip)), **fields)
     return reason, message
 
 
@@ -92,7 +93,7 @@ def claim_completion(mip_id, *, withdraw=False, today=None):
     """Record that the user said the MIP is complete (or, with `withdraw`, that it isn't after all)."""
     today = today or timezone.localdate()
     with transaction.atomic():
-        mip = _locked_mip(mip_id)
+        mip = locked_mip(mip_id)
         if mip.end_date:
             return CompletionResult(None, *_refusal(MIP_COMPLETION_REFUSED_COMPLETED, mip, 'completion claim'))
         if withdraw:
@@ -112,12 +113,16 @@ def claim_completion(mip_id, *, withdraw=False, today=None):
     return CompletionResult(mip)
 
 
-def complete_mip(mip_id, *, end_date=None, end_date_unknown=False, today=None):
-    """Complete the MIP with its confirmed end date (`end_date` ISO, or `end_date_unknown`)."""
+def complete_mip(mip_id, *, end_date=None, end_date_unknown=False, today=None, require_claim=False):
+    """Complete the MIP with the end date the user gave (`end_date` ISO), or with the day they said it was
+    complete (`end_date_unknown`). `require_claim` (the bot tool always sets it): refused unless the user's
+    completion claim is recorded, so a date alone never completes a MIP. Checked under the row lock."""
     now = timezone.now()
     today = today or timezone.localdate()
     with transaction.atomic():
-        mip = _locked_mip(mip_id)
+        mip = locked_mip(mip_id)
+        if require_claim and mip.end_date is None and mip.completion_reported_on is None:
+            return CompletionResult(None, *_refusal(MIP_COMPLETION_REFUSED_NOT_CLAIMED, mip, 'completion'))
         day, refusal = _check_end_date(mip, end_date, end_date_unknown, today)
         if refusal:
             return CompletionResult(None, *refusal)
@@ -147,11 +152,13 @@ def _check_end_date(mip, end_date, end_date_unknown, today):
     if end_date_unknown:
         day = max(mip.completion_reported_on or today, mip.start_date)
     else:
-        day = parse_start_date(end_date)   # any ISO date
+        day = parse_iso_date(end_date)
         if day is None:
             return None, _refusal(MIP_COMPLETION_REFUSED_INVALID, mip, action)
     if day > today:
         return None, _refusal(MIP_COMPLETION_REFUSED_FUTURE, mip, action)
+    if day < created_day(mip):
+        return None, _refusal(MIP_COMPLETION_REFUSED_BEFORE_CREATION, mip, action)
     if day < mip.start_date:
         return None, _refusal(MIP_COMPLETION_REFUSED_BEFORE_START, mip, action)
     return day, None
@@ -163,7 +170,7 @@ def close_mip(mip_id, *, challenges, today=None):
     today = today or timezone.localdate()
     notes = str(challenges or '').strip()
     with transaction.atomic():
-        mip = _locked_mip(mip_id)
+        mip = locked_mip(mip_id)
         if mip.end_date:
             return CompletionResult(None, *_refusal(MIP_COMPLETION_REFUSED_COMPLETED, mip, 'close'))
         if mip.status == MipStatus.CLOSED:
@@ -173,6 +180,9 @@ def close_mip(mip_id, *, challenges, today=None):
         mip.status = MipStatus.CLOSED
         mip.status_changed_at = now
         mip.closure_notes = notes
+        # Not complete after all: an earlier "it's complete" no longer counts, so a later completion is
+        # claimed again and "don't remember" never reuses the old day (the old day stays in the history).
+        mip.completion_reported_on = None
         check_in_engine.update_next_check_in(mip, today=today)
         mip._change_reason = MIP_HISTORY_REASON_CLOSED
         mip.save()
@@ -184,7 +194,7 @@ def close_mip(mip_id, *, challenges, today=None):
 def update_steps(mip_id, *, step_numbers, done):
     """Mark action steps (1-based `step_numbers`) done or not done; only their status changes."""
     with transaction.atomic():
-        mip = _locked_mip(mip_id)
+        mip = locked_mip(mip_id)
         if mip.end_date:
             return StepsResult(None, *_refusal(MIP_COMPLETION_REFUSED_COMPLETED, mip, 'step update'))
         details = mip.details

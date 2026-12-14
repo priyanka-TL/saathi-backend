@@ -4,6 +4,9 @@ import os
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
 from django.db.models import Max
+from chatbot.constants.constants import (
+    EXTRA_CONTENT_KEY, MIP_CHECK_IN_KEY, WS_CHANNEL_PROFILE_KEY, WS_CHANNEL_SESSION_KEY, WS_EVENT_MIP_CHECK_INS_DONE,
+)
 from chatbot.models import ChatSession, CompanyChat, ChatStatus, CompanyBotTypeChoices
 from chatbot.models.company_models import CompanyStateMachine
 import logging
@@ -74,7 +77,65 @@ class AsyncBaseConsumer(AsyncWebsocketConsumer):
     async def chat_message(self, event):
         self.last_activity = asyncio.get_running_loop().time()
         text = event["text"]
+        if self._is_check_in(event) and not self._check_in_is_for_this_chat(event, 'check-in'):
+            return
         await self.send(text_data=json.dumps({"text": text}))
+
+    async def mip_check_ins_done(self, event):
+        """
+        The chat-open MIP check-in task has ended (channel type WS_CHANNEL_TYPE_MIP_CHECK_INS_DONE, sent
+        by services/mip/delivery.send_check_ins_done). Sent as a top-level system frame, like idle_timeout,
+        not inside "text": clients that don't know the event ignore it.
+        """
+        self.last_activity = asyncio.get_running_loop().time()
+        if not self._check_in_is_for_this_chat(event, 'check-ins done'):
+            return
+        await self.send(text_data=json.dumps({
+            "source": "system",
+            "error": False,
+            "event": WS_EVENT_MIP_CHECK_INS_DONE,
+            "count": event.get("count", 0),
+        }))
+
+    @staticmethod
+    def _is_check_in(event):
+        """A MIP check-in message: tagged with its chat, or (untagged) with a check-in in its extra_content."""
+        if WS_CHANNEL_SESSION_KEY in event:
+            return True
+        text = event.get("text")
+        extra_content = text.get(EXTRA_CONTENT_KEY) if isinstance(text, dict) else None
+        return isinstance(extra_content, dict) and bool(extra_content.get(MIP_CHECK_IN_KEY))
+
+    def _check_in_is_for_this_chat(self, event, what):
+        """
+        True when a MIP check-in event (a check-in message or the done frame) may go to the client. A socket can
+        authenticate again, to another chat or as another user, while a check-in task of its earlier chat is still
+        running; that task's events must not reach the new chat. Its check-in is already saved in its own chat,
+        which shows it when opened, so dropping the event loses nothing.
+        - Tagged events (WS_CHANNEL_SESSION_KEY, and WS_CHANNEL_PROFILE_KEY when given) pass only when they match
+          the chat and profile this socket serves now.
+        - Untagged events (from a worker still on older code during a deploy) don't say their chat: they pass only
+          when this socket has served no other chat (served_session_ids).
+        Logs a warning for each dropped event.
+        """
+        session_id = getattr(self, 'session_id', None)
+        tagged_session = event.get(WS_CHANNEL_SESSION_KEY)
+        if WS_CHANNEL_SESSION_KEY in event:
+            allowed = session_id is not None and str(tagged_session) == str(session_id)
+            tagged_profile = event.get(WS_CHANNEL_PROFILE_KEY)
+            if allowed and tagged_profile is not None:
+                allowed = str(tagged_profile) == str(getattr(self, 'profile_id', None))
+        else:
+            served = getattr(self, 'served_session_ids', None)
+            # No served_session_ids: a consumer that doesn't track them keeps the old behaviour.
+            allowed = served is None or (session_id is not None and served == {session_id})
+        if not allowed:
+            logger.warning(
+                '[mip] %s event for chat %s (profile %s) not sent: socket %s now serves chat %s (profile %s)',
+                what, tagged_session if tagged_session is not None else 'unknown (untagged)',
+                event.get(WS_CHANNEL_PROFILE_KEY), self.channel_name, session_id, getattr(self, 'profile_id', None)
+            )
+        return allowed
 
     @database_sync_to_async
     def save_chat_session(self, session_id):

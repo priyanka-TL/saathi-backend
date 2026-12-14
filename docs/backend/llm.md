@@ -49,7 +49,11 @@ provider API keys or provider-specific SDKs for this path.
   resolves strictly from `gateway_provider`/`gateway_model`, with
   `other_params.custom_model` (a free-text override, for a model id not yet
   surfaced in the gateway's own catalog for that provider) taking priority
-  over `gateway_model` when set. There is no fallback to the legacy
+  over `gateway_model` when set. The override belongs to the bot's provider:
+  `CompanyBot.save()` clears it when `gateway_provider` changes, unless a new
+  value is given in the same save or the bot had no provider before. The
+  bot_setup sync shows that removal in its plan, and warns when an override
+  stays in use. There is no fallback to the legacy
   `provider`/`llm_model` fields on `CompanyBot` for this call — those fields
   remain on the model for the direct-call path and for display purposes only.
 - **`call_llm_gateway(messages, provider, model, params, tools, tool_choice)`** —

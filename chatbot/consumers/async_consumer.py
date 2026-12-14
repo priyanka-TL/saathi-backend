@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import time
 from django.conf import settings
 from django.db import transaction
 from chatbot.celery_tasks.common_chat_tasks import save_in_company_db
@@ -56,6 +57,9 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
         self.background_tasks = set()
         # The chat-open MIP check-in task queued at authenticate (BE-05); the next message waits for it.
         self.due_check_in_task = None
+        # Every chat this socket has authenticated to: an untagged check-in event passes only while it is just one
+        # (AsyncBaseConsumer._check_in_is_for_this_chat).
+        self.served_session_ids = set()
 
     async def disconnect(self, code):
         try:
@@ -69,10 +73,12 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
     def queue_due_check_ins(self):
         """
         BE-05: queue the task that sends this chat's due MIP check-ins to this socket
-        (chatbot/services/mip/due_check_ins.py). Returns its AsyncResult, or None if it could not be queued.
+        (chatbot/services/mip/due_check_ins.py), with the time it was queued so the task can log its queue
+        wait. Returns its AsyncResult, or None if it could not be queued.
         """
         try:
-            return send_due_mip_messages.delay(self.session_id, self.channel_name, self.route)
+            return send_due_mip_messages.delay(self.session_id, self.channel_name, self.route,
+                                               queued_at=time.time())
         except Exception:
             logger.exception('[mip] queueing the due check-ins of chat %s failed', self.session_id)
             return None
@@ -122,6 +128,10 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
                 # The client's profileid is not used: the profile comes from Elevate.
                 self.session_id = None
                 self.profile_id = None
+                # Only a handle to the earlier chat's check-in task, so this chat's first message doesn't wait for
+                # it. The task itself keeps running: it saves its check-in in its own chat, and its events to this
+                # socket are dropped (AsyncBaseConsumer._check_in_is_for_this_chat).
+                self.due_check_in_task = None
                 session_id = text_data_json.get('sessionid')
                 self.route = text_data_json.get('route')
                 self.bot_route = text_data_json.get('bot_route')
@@ -204,6 +214,7 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
                     await self.close()
                     return
                 self.session_id = session_id
+                self.served_session_ids.add(session_id)
 
                 if not session_created:
                     company_chat_status = await self.determine_company_chat_status_async(
@@ -211,6 +222,9 @@ class AsyncSocketConsumer(AsyncBaseConsumer):
                     )
                     await self.update_session_status(chat_status=company_chat_status)
                     self.due_check_in_task = self.queue_due_check_ins()
+                    if self.due_check_in_task is None:
+                        # Not queued (broker down): tell the client now that no check-in is coming.
+                        await self.mip_check_ins_done({"count": 0})
             else:
                 # Validate that user is authenticated before processing messages
                 if not self.session_id or not self.bot_route:

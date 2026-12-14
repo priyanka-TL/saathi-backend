@@ -28,6 +28,9 @@ way on a fresh database and on an existing one:
   openrouter, the provider the bot files' SETTINGS use. For another provider,
   the bot file's GATEWAY_MODELS supplies the model. SETTINGS gateway_provider
   and gateway_model are set from it, and gateway_sub_provider is cleared.
+- other_params.custom_model overrides gateway_model at runtime. A run that
+  changes the bot's provider removes it, because it names a model of the old
+  provider. Otherwise it is kept, with a WARNING that it is in use.
 
 The run itself:
 1. A dry run (the default) prints every change and writes nothing.
@@ -78,6 +81,7 @@ UNCHANGED = 'UNCHANGED'
 SKIPPED = 'SKIPPED'
 CHANGES = (CREATED, UPDATED)
 
+CUSTOM_MODEL_KEY = 'custom_model'   # other_params key that overrides gateway_model at runtime
 DEFAULT_PROVIDER = 'openrouter'   # --provider default: the gateway_provider in the bot files' SETTINGS
 
 PART_COMMON = 'common'   # applied when any other part is accepted (Language rows)
@@ -502,13 +506,17 @@ def plan_bot(ctx):
             diffs.append(_json_diff('tool_context', current_tools, desired_tools))
             bot.tool_context = dump_tool_context(desired_tools)
             fields.append('tool_context')
-        if module.OTHER_PARAMS:
-            current_params = bot.other_params if isinstance(bot.other_params, dict) else {}
-            merged = _merge_other_params(current_params, module.OTHER_PARAMS, _merged_keys(module))
-            if merged != current_params:
-                diffs.append(_json_diff('other_params', current_params, merged))
-                bot.other_params = merged
-                fields.append('other_params')
+        current_params = bot.other_params if isinstance(bot.other_params, dict) else {}
+        merged = _merge_other_params(current_params, module.OTHER_PARAMS, _merged_keys(module))
+        # bot.gateway_provider is still the stored one here; SETTINGS are set on the row below.
+        new_provider = module.SETTINGS.get('gateway_provider', bot.gateway_provider)
+        if bot.gateway_provider and new_provider != bot.gateway_provider \
+                and CUSTOM_MODEL_KEY not in module.OTHER_PARAMS:
+            merged.pop(CUSTOM_MODEL_KEY, None)   # as CompanyBot.save() does, so the plan shows it
+        if merged != current_params:
+            diffs.append(_json_diff('other_params', current_params, merged))
+            bot.other_params = merged
+            fields.append('other_params')
         for field, new in module.SETTINGS.items():
             old = getattr(bot, field)
             if old != new:
@@ -516,6 +524,10 @@ def plan_bot(ctx):
                 setattr(bot, field, copy.deepcopy(new))
                 fields.append(field)
         op = Op('bot', label, bot, UPDATED if fields else UNCHANGED, PART_BOT, fields, diffs, before)
+        override = merged.get(CUSTOM_MODEL_KEY)
+        if isinstance(override, str) and override.strip():
+            ctx.warn(op, f'other_params.{CUSTOM_MODEL_KEY} is {override!r}; requests use it instead of '
+                         f'gateway_model {bot.gateway_model!r}. Remove it in admin if it is not intended')
         before_sig = tool_signature(current_tools) if isinstance(current_tools, (dict, list)) else {}
         op.tool_breaking, op.tool_notes = compare_tools(before_sig, tool_signature(desired_tools))
 

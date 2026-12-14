@@ -9,6 +9,7 @@ from django.utils import timezone
 from django.core.validators import MinValueValidator, MaxValueValidator
 from simple_history.models import HistoricalRecords
 
+from chatbot.constants.constants import CUSTOM_MODEL_KEY
 from chatbot.constants.tool_definitions import SEARCH_KNOWLEDGE_BASE_TOOL, SEARCH_KNOWLEDGE_BASE_TOOL_NAME
 from chatbot.constants.voice_provider_defaults import get_provider_defaults, VOICE_PROVIDER_DEFAULTS
 from chatbot.constants.provider_slugs import VOICE_PROVIDER_TO_SLUG, SLUG_TO_VOICE_PROVIDER
@@ -302,11 +303,22 @@ class CompanyBot(models.Model):
             reset_fields |= {'tool_context'}
         gateway_fields_changing = update_fields is None or {'gateway_provider', 'gateway_model'} & set(update_fields)
         if self.pk and gateway_fields_changing:
-            old = CompanyBot.objects.filter(pk=self.pk).only('gateway_provider', 'gateway_model').first()
+            old = CompanyBot.objects.filter(pk=self.pk).only(
+                'gateway_provider', 'gateway_model', 'other_params').first()
             if old and old.gateway_provider != self.gateway_provider:
                 self.gateway_model = None
                 self.gateway_sub_provider = None
                 reset_fields |= {'gateway_model', 'gateway_sub_provider'}
+                # custom_model overrides gateway_model, so one chosen for the old provider goes too. A new
+                # value given in this save stays. If the caller doesn't save other_params, start from the
+                # stored value, so its other unsaved edits aren't written.
+                saves_params = update_fields is None or 'other_params' in update_fields
+                params = self.other_params if saves_params else old.other_params
+                if old.gateway_provider and isinstance(params, dict) and isinstance(old.other_params, dict) \
+                        and CUSTOM_MODEL_KEY in params \
+                        and params[CUSTOM_MODEL_KEY] == old.other_params.get(CUSTOM_MODEL_KEY):
+                    self.other_params = {k: v for k, v in params.items() if k != CUSTOM_MODEL_KEY}
+                    reset_fields |= {'other_params'}
             elif old and old.gateway_model != self.gateway_model:
                 self.gateway_sub_provider = None
                 reset_fields |= {'gateway_sub_provider'}

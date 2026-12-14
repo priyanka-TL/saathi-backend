@@ -20,3 +20,10 @@ config/qa-dev-prod-mitra-bucket.json
 .vscode/
 .claude/
 .venv/
+tests/
+setup/
+shikshalokam_mohini/test_settings.py
+.change_check/
+.claude
+scripts/run_tests.py
+chatbot/tests/*

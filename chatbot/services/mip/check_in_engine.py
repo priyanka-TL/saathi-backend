@@ -9,9 +9,13 @@ stored on the MIP as next_check_in_rule + next_check_in_on. The engine only deci
 Callers change the MIP's fields and then call update_next_check_in(mip) before their one
 save, with their own history reason. One function covers every event: creation, a start
 date set or changed, a completion claim, completion, reopen, pause/resume, tracking
-switched off or on, and story events. record_check_in_ask records an ask (the claim, made
-before the question is saved and sent) and moves to the next question; it refuses a question
-the MIP's current state no longer takes, so a caller that skipped the recalculation sends nothing.
+switched off or on, and story events. claim_check_in records an ask (the claim, made before
+the question is saved and sent) and moves to the next question. Under the MIP lock it asks the
+question owed today, which can differ from the stored one, and it refuses a question the MIP's
+current state no longer takes, or whose stored date is now later than today, so a caller that skipped the
+recalculation, or found the date due before it was moved, sends nothing. When the
+rules owe nothing today but the stored date has come (a date moved earlier in admin), it asks the
+stored question (stored_question_due).
 
 The rules (design Plans/SAATHI_1.5.0_MIP_Tracking_README.md sections 4.6 and 6.2):
 - Phase: only the rules whose trigger fits the MIP's state apply (_phase_triggers).
@@ -38,6 +42,12 @@ Asks per rule are counted from the check-in messages saved in the MIP's chat
 last_check_in_at are kept by record_check_in_ask. An ask whose message failed to save is
 missing from the per-rule count. Editing a rule in admin applies from each MIP's next ask
 or event: dates already stored on MIPs are not moved.
+
+The completion-date question (COMPLETION_CLAIMED, COUNTED_ON_DELIVERY) counts as asked only once
+its message is saved. Its claim is recorded as "claimed, not delivered yet". The sender then calls
+confirm_check_in_delivered, which relabels that History row "Check-in asked", or, when nothing was
+saved, release_check_in_claim, which gives the claim back so the question is due again. Every other
+question counts as asked when it is claimed.
 """
 import logging
 import math
@@ -51,6 +61,7 @@ from django.utils import timezone
 
 from chatbot.constants.constants import (
     EXTRA_CONTENT_KEY, LOGGER_NAME, MIP_CHECK_IN_KEY, MIP_HISTORY_REASON_CHECK_IN_ASKED,
+    MIP_HISTORY_REASON_CHECK_IN_CLAIMED, MIP_HISTORY_REASON_CHECK_IN_RELEASED,
     MIP_HISTORY_REASON_CHECK_INS_RECALCULATED, MIP_IDS_KEY,
 )
 from chatbot.models import CompanyChat, Flow, Mip, MipCheckInRule
@@ -60,6 +71,8 @@ logger = logging.getLogger(LOGGER_NAME)
 
 # Triggers whose question is also asked on the trigger day itself (k = 0 of an EVERY_N_DAYS rule).
 ASKED_ON_TRIGGER_DAY = (MipCheckInTrigger.MIP_CREATED, MipCheckInTrigger.MIP_COMPLETED)
+# Triggers whose question counts as asked only once its message is saved (see the module docstring).
+COUNTED_ON_DELIVERY = (MipCheckInTrigger.COMPLETION_CLAIMED,)
 
 # Fields record_check_in_ask writes.
 _ASK_FIELDS = ['check_in_count', 'last_check_in_at', 'next_check_in_rule', 'next_check_in_on', 'updated_at']
@@ -355,21 +368,62 @@ def update_next_check_in(mip, *, today=None, rules=None, state=None):
     return changed
 
 
-def record_check_in_ask(mip_id, rule_code, *, now=None):
+def stored_question_due(mip, state, owed, today):
     """
-    Record that the MIP's next question (`rule_code`) is being asked now, and move on to the
-    next one. This is the claim: call it before saving and sending the question, and send only
-    when it returns the MIP. Returns None (nothing to send) when the next question is no longer
-    `rule_code`, when the MIP was already asked today, or when the rule was switched off or the
-    MIP no longer takes it (paused, closed, tracking declined or in another phase since the
-    question was stored); in the last two cases the next question is recalculated.
+    True when the rules owe nothing today (`owed`, next_check_in's answer for today, is None or later) but
+    the MIP's stored next question has come due by its stored date, e.g. a date moved earlier in admin. It is
+    then asked as stored, if its rule is on, the MIP's phase takes it and it is under its max asks.
+    """
+    rule = mip.next_check_in_rule
+    if rule is None or mip.next_check_in_on is None or mip.next_check_in_on > today:
+        return False
+    if owed is not None and owed.due_on <= today:
+        return False   # the rules owe a question today: that one is asked (highest priority)
+    asks = state.asks.get(rule.code)
+    return (rule.is_active and rule.trigger in _phase_triggers(state)
+            and not (rule.max_asks and asks and asks.count >= rule.max_asks))
+
+
+class CheckInClaim(NamedTuple):
+    """A recorded ask: the MIP after it, and the rule asked (the question owed today)."""
+    mip: Mip
+    rule: MipCheckInRule
+    previous_ask_at: datetime | None = None   # the MIP's last_check_in_at before this claim
+    history_id: int | None = None   # the claim's History row; set only for a COUNTED_ON_DELIVERY rule
+
+
+def counted_on_delivery(rule):
+    """True when an ask of `rule` counts only once its message is saved (the completion-date question)."""
+    return rule is not None and rule.trigger in COUNTED_ON_DELIVERY
+
+
+def record_check_in_ask(mip_id, rule_code, *, now=None):
+    """claim_check_in, returning only the MIP (or None)."""
+    claim = claim_check_in(mip_id, rule_code, now=now)
+    return claim.mip if claim else None
+
+
+def claim_check_in(mip_id, rule_code, *, now=None):
+    """
+    Record that the MIP's stored next question (`rule_code`) is being asked now, and move on to
+    the next one. This is the claim: call it before saving and sending, and send only the rule it
+    returns. The stored date is read under the MIP lock: a date later than today is never asked early.
+    On a stored date of today or earlier the engine picks the question owed today (one missed question, the
+    highest priority); it can differ from the stored one, which was picked on an earlier day (e.g. a
+    midpoint stored for the end day, when the end check-in is owed). When the rules owe nothing today
+    but the stored date has come (moved earlier in admin), the stored question is asked as stored.
+    Returns CheckInClaim(mip, rule asked), or None (nothing to send) when the stored question is no
+    longer `rule_code`, the MIP was already asked today, the stored date is now later, the rule was
+    switched off, the MIP no longer takes it (paused, closed, tracking declined or in another phase),
+    or nothing is owed today and the stored question can't be asked (e.g. its max asks reached); in
+    the last three cases the next question is recalculated.
     """
     now = now or timezone.now()
     today = _local_day(now)
     with transaction.atomic():
-        mip = (Mip.objects.select_for_update(of=('self',))
-               .select_related('next_check_in_rule', 'chat_session')
-               .get(pk=mip_id))
+        # Nothing joined: a joined row is read as it was when the query started, so after waiting for the
+        # lock it could be the old next question. The rule and chat load after the lock, in their own queries.
+        mip = Mip.objects.select_for_update(of=('self',)).get(pk=mip_id)
         rule = mip.next_check_in_rule
         if rule is None or rule.code != rule_code:
             logger.info('[mip] MIP %s: next question is %s, not %s; ask not recorded',
@@ -399,16 +453,102 @@ def record_check_in_ask(mip_id, rule_code, *, now=None):
                            'next question recalculated', mip_id, mip.status, mip.is_tracking_declined, rule_code)
             return None
 
+        if mip.next_check_in_on > today:
+            # Read under the lock: the date was moved later after the caller found it due (e.g. in admin).
+            # Left as stored and asked on that day, even when the rules owe a question today.
+            logger.info('[mip] MIP %s: %s is now due on %s; not asked today', mip_id, rule_code, mip.next_check_in_on)
+            return None
+
+        # The question owed today. Not asked today yet (checked above), so it is never moved to tomorrow here.
+        owed = next_check_in(state, rules, today)
+        if owed is not None and owed.due_on <= today:
+            asked = owed.rule
+        elif stored_question_due(mip, state, owed, today):
+            # The rules owe nothing today, but the stored date has come (e.g. moved earlier in admin).
+            asked = rule
+            logger.info('[mip] MIP %s: nothing owed by the rules today; stored %s (due %s) asked',
+                        mip_id, rule_code, mip.next_check_in_on)
+        else:
+            # Nothing is owed today (e.g. the stored question reached its max asks): the stored one is not sent.
+            if update_next_check_in(mip, today=today, rules=rules, state=state):
+                mip._change_reason = MIP_HISTORY_REASON_CHECK_INS_RECALCULATED
+                mip.save(update_fields=_NEXT_FIELDS)
+            logger.warning('[mip] MIP %s: nothing is owed today (stored %s); not asked, next question recalculated',
+                           mip_id, rule_code)
+            return None
+        if asked.pk != rule.pk:
+            logger.info('[mip] MIP %s: stored %s, owed today %s; %s asked', mip_id, rule_code, asked.code, asked.code)
+            mip.next_check_in_rule = asked   # the ask counts for the rule asked
+            mip.check_in_count = 0
+
         asks = dict(state.asks)
-        previous = asks.get(rule_code)
+        previous = asks.get(asked.code)
         if previous is None or previous.last_on != today:   # count this ask once, saved message or not
-            asks[rule_code] = RuleAsks((previous.count if previous else 0) + 1, today)
+            asks[asked.code] = RuleAsks((previous.count if previous else 0) + 1, today)
+        previous_ask_at = mip.last_check_in_at
         mip.check_in_count += 1
         mip.last_check_in_at = now
         update_next_check_in(mip, today=today, rules=rules, state=load_state(mip, today=today, asks=asks))
-        mip._change_reason = MIP_HISTORY_REASON_CHECK_IN_ASKED
+        counted_later = counted_on_delivery(asked)
+        mip._change_reason = MIP_HISTORY_REASON_CHECK_IN_CLAIMED if counted_later else MIP_HISTORY_REASON_CHECK_IN_ASKED
         mip.save(update_fields=_ASK_FIELDS)
+        history_id = (mip.history.order_by('-history_id').values_list('history_id', flat=True).first()
+                      if counted_later else None)
 
-    logger.info('[mip] MIP %s: %s asked; next %s on %s', mip_id, rule_code,
+    logger.info('[mip] MIP %s: %s %s; next %s on %s', mip_id, asked.code, 'claimed' if counted_later else 'asked',
                 mip.next_check_in_rule.code if mip.next_check_in_rule else None, mip.next_check_in_on)
-    return mip
+    return CheckInClaim(mip, asked, previous_ask_at, history_id)
+
+
+def confirm_check_in_delivered(claim):
+    """
+    The message of a COUNTED_ON_DELIVERY claim was saved: its History row, still "claimed, not delivered yet",
+    becomes "Check-in asked". Returns True when relabelled. Never raises.
+    """
+    if not counted_on_delivery(claim.rule) or claim.history_id is None:
+        return False
+    try:
+        relabelled = (Mip.history
+                      .filter(history_id=claim.history_id, history_change_reason=MIP_HISTORY_REASON_CHECK_IN_CLAIMED)
+                      .update(history_change_reason=MIP_HISTORY_REASON_CHECK_IN_ASKED))
+    except Exception:
+        logger.exception('[mip] MIP %s: marking %s as delivered in its History failed', claim.mip.pk, claim.rule.code)
+        return False
+    return bool(relabelled)
+
+
+def release_check_in_claim(claim):
+    """
+    Give back a COUNTED_ON_DELIVERY claim whose message was not saved (no text, or the save failed). Under the MIP
+    lock, and only while the MIP still holds this claim: last_check_in_at goes back to its value before the claim,
+    check_in_count down by one, and the next question is worked out again from the MIP's current state. So the
+    question is due again (asked at the next chat opening), and a completion saved meanwhile is kept. The claim's
+    History row keeps "claimed, not delivered yet"; a "claim released" row follows. Any other claim is refused: it
+    counts as asked when claimed. Returns True when given back. Never raises.
+    """
+    if not counted_on_delivery(claim.rule):
+        logger.warning('[mip] MIP %s: %s counts as asked when claimed; claim not released',
+                       claim.mip.pk, claim.rule.code)
+        return False
+    claimed_at = claim.mip.last_check_in_at
+    try:
+        with transaction.atomic():
+            mip = Mip.objects.select_for_update(of=('self',)).get(pk=claim.mip.pk)
+            if mip.last_check_in_at != claimed_at:
+                logger.warning('[mip] MIP %s changed after the %s claim (last ask %s, not %s); claim not released',
+                               mip.pk, claim.rule.code, mip.last_check_in_at, claimed_at)
+                return False
+            mip.last_check_in_at = claim.previous_ask_at
+            mip.check_in_count = max(mip.check_in_count - 1, 0)
+            update_next_check_in(mip, today=_local_day(claimed_at))
+            mip._change_reason = MIP_HISTORY_REASON_CHECK_IN_RELEASED
+            mip.save(update_fields=_ASK_FIELDS)
+    except Exception:
+        # The claim stays used: the question is asked again on the next date the claim stored, not today.
+        logger.exception('[mip] MIP %s (chat %s): releasing the %s claim failed; not delivered today, next %s. Claimed '
+                         'at %s, asked before at %s, History row %s', claim.mip.pk, claim.mip.chat_session.session,
+                         claim.rule.code, claim.mip.next_check_in_on, claimed_at, claim.previous_ask_at, claim.history_id)
+        return False
+    logger.warning('[mip] MIP %s: %s not delivered; claim released, next %s on %s', mip.pk, claim.rule.code,
+                   mip.next_check_in_rule.code if mip.next_check_in_rule else None, mip.next_check_in_on)
+    return True
