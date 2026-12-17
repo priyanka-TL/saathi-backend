@@ -13,6 +13,9 @@ The rules (scope 1.5.0, "Start Date Management"):
   attempt. At MIP_START_DATE_MAX_INVALID_ATTEMPTS the creation date is saved as the start date
   ("defaulted"); before that, nothing else changes and the question goes on.
 - Once a start date is saved, an unusable new date is only refused: nothing changes, nothing is counted.
+- With allow_change=False a saved start date is never replaced (MIP_START_DATE_REFUSED_ALREADY_SET). This is checked
+  under the row lock, so two messages saving at once can't overwrite the first date. The set_mip_start_date tool
+  allows a change only after the user chose "Change it" (chatbot/services/mip/tools.py).
 
 On a new date: planned_end_date = start + duration - 1, GENERATED becomes STARTED, and the
 check-in engine picks the next question (the first timeline check-in, or one missed
@@ -29,7 +32,8 @@ from django.utils import timezone
 from chatbot.constants.constants import (
     LOGGER_NAME, MIP_HISTORY_REASON_START_DATE_CHANGED, MIP_HISTORY_REASON_START_DATE_DEFAULTED,
     MIP_HISTORY_REASON_START_DATE_INVALID, MIP_HISTORY_REASON_START_DATE_SET, MIP_START_DATE_MAX_INVALID_ATTEMPTS,
-    MIP_START_DATE_REFUSED_BEFORE_CREATION, MIP_START_DATE_REFUSED_COMPLETED, MIP_START_DATE_REFUSED_INVALID,
+    MIP_START_DATE_REFUSED_ALREADY_SET, MIP_START_DATE_REFUSED_BEFORE_CREATION, MIP_START_DATE_REFUSED_COMPLETED,
+    MIP_START_DATE_REFUSED_INVALID,
 )
 from chatbot.constants.messages import (
     MIP_MSG_START_DATE_BEFORE_CREATION, MIP_MSG_START_DATE_COMPLETED, MIP_MSG_START_DATE_INVALID,
@@ -78,10 +82,12 @@ def refusal_message(reason, *, created_on):
     return _REFUSAL_MESSAGES[reason].format(created_on=format_day(created_on))
 
 
-def save_start_date(mip_id, *, start_date=None, start_date_unknown=False, no_usable_date=False, today=None):
+def save_start_date(mip_id, *, start_date=None, start_date_unknown=False, no_usable_date=False, today=None,
+                    allow_change=True):
     """
     Save the MIP's start date and work out its next question; returns a StartDateResult.
     `no_usable_date`: the user answered the start-date question without a date that can be read.
+    `allow_change`: False refuses to replace a start date that is already saved.
     """
     now = timezone.now()
     today = today or timezone.localdate()
@@ -110,6 +116,10 @@ def save_start_date(mip_id, *, start_date=None, start_date_unknown=False, no_usa
             new_start = created_on if start_date_unknown else parse_iso_date(start_date)
             if previous == new_start:
                 return StartDateResult(mip, previous_start=previous)
+            if previous is not None and not allow_change:
+                logger.info('[mip] start date %s for MIP %s not saved: %s is already saved', new_start, mip_id,
+                            previous)
+                return StartDateResult(None, MIP_START_DATE_REFUSED_ALREADY_SET, previous_start=previous)
             history_reason = MIP_HISTORY_REASON_START_DATE_SET if previous is None \
                 else MIP_HISTORY_REASON_START_DATE_CHANGED
             defaulted = False

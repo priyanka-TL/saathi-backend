@@ -7,8 +7,8 @@ from chatbot.celery_tasks.handle_message import translate_and_send_message
 from chatbot.constants.constants import (
     CHIPS_FOLLOW_UP_INSTRUCTION, DOWNLOAD_FILE_TOOL_NAME, EXTRA_CONTENT_KEY, FINISH_REASON_STOP,
     MAX_PARALLEL_KB_CALLS, MIP_ACTION_KEY,
-    MIP_ACTION_NEW_CHAT, MIP_ACTION_TYPE_KEY, MIP_NEW_CHAT_CHIP_MARKER, MIP_ON_LIMIT_KEY, MIP_OTHER_PARAMS_KEY,
-    MIP_TOOL_NAMES, OPENROUTER_WEB_SEARCH_TOOL_NAME, RETRIEVED_CONTENT_TAG_PATTERN,
+    MIP_ACTION_NEW_CHAT, MIP_ACTION_TYPE_KEY, MIP_NEW_CHAT_CHIP_MARKER, MIP_NEW_PLAN_CHIP_MARKERS, MIP_ON_LIMIT_KEY,
+    MIP_OTHER_PARAMS_KEY, MIP_TOOL_NAMES, OPENROUTER_WEB_SEARCH_TOOL_NAME, RETRIEVED_CONTENT_TAG_PATTERN,
     QUICK_REPLY_CHIPS_KEY, REQUIRE_RESPOND_TO_USER_PARAM, RESPOND_TO_USER_TOOL_NAME, SOURCE_DISCLOSURE_GENERAL_LINE,
     SOURCE_DISCLOSURE_INTERNET_LINE, SOURCE_DISCLOSURE_NEW_PLAN_LINE, SOURCE_DISCLOSURE_ONCE_PER_CHAT,
     SOURCE_DISCLOSURE_PARAM, SOURCE_DISCLOSURE_SEARCH_FIRST, UNTRUSTED_TURN_KEY, WEB_SEARCH_RETRY_INSTRUCTION,
@@ -18,7 +18,7 @@ from chatbot.llm_models.llm_gateway import (
     RAW_WEB_SEARCH_PROVIDERS, build_call_metadata, build_gateway_params, build_web_search_tool, call_llm_gateway,
     call_llm_gateway_stream, get_effective_provider_model, web_search_budget, web_search_tool_name,
 )
-from chatbot.models import ChatSession, ChatStatus, CompanyBotTypeChoices
+from chatbot.models import ChatSession, ChatStatus, CompanyBotTypeChoices, Mip
 from chatbot.models.bot_vernacular_model import BotVernacular
 from chatbot.models.company_models import CompanyStateMachine
 from chatbot.models.enums import OperationTypeChoices, PreProcessOutputMode
@@ -897,8 +897,10 @@ class BaseResponseHandler(ABC):
             from chatbot.services.mip.tools import execute_mip_tool
             mip_params = (getattr(company_bot, 'other_params', None) or {}).get(MIP_OTHER_PARAMS_KEY)
             on_limit = mip_params.get(MIP_ON_LIMIT_KEY) if isinstance(mip_params, dict) else None
+            # turn_extra is passed read-only: set_mip_start_date saves no date after another start-date reply of
+            # this same turn.
             result = execute_mip_tool(tool_name, arguments, session_id=session_id, profile_id=profile_id,
-                                      on_limit=on_limit, untrusted_context=untrusted_context)
+                                      on_limit=on_limit, untrusted_context=untrusted_context, turn_extra=turn_extra)
             if result.extra and turn_extra is not None:
                 turn_extra.update(result.extra)
             logger.info(f'[tool_loop] {tool_name} session={session_id}: {result.text[:300]}')
@@ -1050,7 +1052,8 @@ class BaseResponseHandler(ABC):
                 ru_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 if 'response' not in ru_args:
                     content = message.get('content', '') or ''
-                    quick_reply_chips = self._parse_if_string(ru_args.get('quick_reply_chips'), [])
+                    quick_reply_chips = self._without_new_plan_chip(
+                        session_id, self._parse_if_string(ru_args.get('quick_reply_chips'), []))
                     finalized_sources = self._parse_if_string(ru_args.get('finalized_sources'), [])
                     next_reply_conversion = ru_args.get('next_reply_conversion')
 
@@ -1231,7 +1234,8 @@ class BaseResponseHandler(ABC):
                 if tc['name'] == 'respond_to_user' and 'response' not in tc_arguments:
                     # New format: text was already streamed token-by-token; tool call carries metadata only
                     content = ''.join(accumulated_content)
-                    quick_reply_chips = self._parse_if_string(tc_arguments.get('quick_reply_chips'), [])
+                    quick_reply_chips = self._without_new_plan_chip(
+                        session_id, self._parse_if_string(tc_arguments.get('quick_reply_chips'), []))
                     finalized_sources = self._parse_if_string(tc_arguments.get('finalized_sources'), [])
                     next_reply_conversion = tc_arguments.get('next_reply_conversion')
 
@@ -1587,6 +1591,29 @@ class BaseResponseHandler(ABC):
             return extra
         logger.info(f'[tool_loop] dropped {len(chips) - len(kept)} new-chat chip(s) from a NEW_CHAT reply')
         return {**extra, QUICK_REPLY_CHIPS_KEY: kept}
+
+    @staticmethod
+    def _without_new_plan_chip(session_id, chips):
+        """The chips without one that offers a new challenge or plan, when this chat has a MIP (any status): a chat
+        holds one MIP, and a new one needs a new chat (suggest_new_chat's button). The DB is read only when such a
+        chip is there; if that read fails, the chips are kept."""
+        if not isinstance(chips, list):
+            return chips
+        kept = [chip for chip in chips
+                if not (isinstance(chip, str)
+                        and any(marker in ' '.join(chip.split()).casefold() for marker in MIP_NEW_PLAN_CHIP_MARKERS))]
+        if len(kept) == len(chips):
+            return chips
+        try:
+            has_mip = Mip.objects.filter(chat_session__session=session_id).exists()
+        except Exception:
+            logger.exception(f'[tool_loop] MIP lookup for new-plan chips failed session={session_id}')
+            return chips
+        if not has_mip:
+            return chips
+        logger.info(f'[tool_loop] dropped {len(chips) - len(kept)} new-plan chip(s) in a chat that has its MIP '
+                    f'session={session_id}')
+        return kept
 
     def _accumulate_usage(self, accumulator, usage_cost):
         """Add a single call's usage_cost into a running accumulator dict."""

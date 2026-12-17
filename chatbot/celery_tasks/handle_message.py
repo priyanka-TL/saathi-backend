@@ -3,6 +3,7 @@ from channels.layers import get_channel_layer
 from chatbot.constants.constants import (
     MIP_ACTION_CARRY_TEXT_KEY, MIP_ACTION_KEY, WS_CHANNEL_PROFILE_KEY, WS_CHANNEL_SESSION_KEY,
 )
+from chatbot.constants.provider_slugs import CHIP_JOINED_TRANSLATION_PROVIDER_SLUGS
 from chatbot.models import RouteLanguageChoices, Voice, VoiceType
 from chatbot.utils.audio_provider_utils import text_translate_provider
 import logging
@@ -18,6 +19,44 @@ def _translate_chips(extra_content, voice_provider, route):
     chips = extra_content.get('quick_reply_chips')
     if not chips:
         return extra_content
+    texts = [chip for chip in chips if isinstance(chip, str)]
+    translated = None
+    numbered = sum(1 for text in texts if any(ch.isdigit() for ch in text))
+    if numbered > 1 and not any('\n' in text for text in texts) \
+            and getattr(voice_provider, 'provider_slug', None) in CHIP_JOINED_TRANSLATION_PROVIDER_SLUGS:
+        translated = _translate_chips_joined(chips, texts, voice_provider, route)
+    if translated is None:
+        translated = _translate_each_chip(chips, voice_provider, route)
+    extra_content['quick_reply_chips'] = translated
+    return extra_content
+
+
+def _translate_chips_joined(chips, texts, voice_provider, route):
+    """
+    The chips translated in one request, one per line, so the provider sees them together. None when that can't
+    be used: the request failed, or it didn't return one non-empty line per text chip. Non-text chips keep their
+    place.
+    """
+    try:
+        resp = text_translate_provider(
+            voice_provider=voice_provider, message_body='\n'.join(texts), target_language=route, source_language='en'
+        )
+    except Exception as e:
+        logger.error('[_translate_chips] joined chip translation exception: %s — translating one by one', e)
+        return None
+    status = resp.get('status') if isinstance(resp, dict) else None
+    content = resp.get('content') if status == 200 else None
+    lines = [line.strip() for line in content.strip().split('\n')] if isinstance(content, str) else []
+    if len(lines) != len(texts) or not all(lines):
+        logger.info('[_translate_chips] joined chip translation unusable (status=%s, %s lines for %s chips) '
+                    '— translating one by one', status, len(lines), len(texts))
+        return None
+    next_line = iter(lines)
+    return [next(next_line) if isinstance(chip, str) else chip for chip in chips]
+
+
+def _translate_each_chip(chips, voice_provider, route):
+    """One translation request per chip; a chip whose translation fails stays in English."""
     translated = []
     for chip in chips:
         if not isinstance(chip, str):
@@ -36,8 +75,7 @@ def _translate_chips(extra_content, voice_provider, route):
         except Exception as e:
             logger.error('[_translate_chips] chip translation exception: %s — using original', e)
             translated.append(chip)
-    extra_content['quick_reply_chips'] = translated
-    return extra_content
+    return translated
 
 
 def _translate_action(extra_content, voice_provider, route):

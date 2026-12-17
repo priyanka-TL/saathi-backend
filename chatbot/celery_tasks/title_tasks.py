@@ -1,5 +1,7 @@
 from celery import shared_task
-from chatbot.constants.constants import LLM_ROLE_ASSISTANT
+from chatbot.constants.constants import (
+    LLM_ROLE_ASSISTANT, SESSION_TITLE_MAX_CHARS, SESSION_TITLE_QUOTE_CHARS, SESSION_TITLE_REJECT_MARKERS,
+)
 from chatbot.models import ChatSession, CompanyChat, Voice, VoiceType
 from chatbot.models.company_models import Flow
 from chatbot.llm_models.llm_gateway import (
@@ -12,6 +14,23 @@ import json_repair
 import logging
 
 logger = logging.getLogger('django')
+
+
+def _clean_title(raw):
+    """
+    The title to save, or None when the model's value is not a real title.
+    The model sometimes copies its reply format into the title: '""' for "no title yet", or the whole
+    {"title": ..., "reason": ...} JSON with tool-call markup. Those are not saved, so the chat keeps no
+    title and the next user message asks again.
+    """
+    if not isinstance(raw, str):
+        return None
+    title = raw.strip().strip(SESSION_TITLE_QUOTE_CHARS).strip()
+    if not title or len(title) > SESSION_TITLE_MAX_CHARS:
+        return None
+    if any(marker in title for marker in SESSION_TITLE_REJECT_MARKERS):
+        return None
+    return title
 
 
 @shared_task
@@ -90,8 +109,12 @@ def generate_session_title(session_id, language='en'):
         logger.error("Error extracting title for session %s: %s", session_id, e)
         return
 
+    raw_title = output_title
+    output_title = _clean_title(raw_title)
     if not output_title:
-        logger.error("No title value in generate_title tool call for session %s", session_id)
+        # Not saved: the chat has no qualifying topic yet, or the value is not a title.
+        logger.warning("No usable title for session %s (model value %r), not saved",
+                       session_id, str(raw_title)[:200])
         return
 
     if language != 'en':
@@ -103,7 +126,8 @@ def generate_session_title(session_id, language='en'):
             source_language='en'
         )
         if translated.get('status') == 200:
-            output_title = translated.get('content')
+            # An empty or junk translation keeps the checked title instead.
+            output_title = _clean_title(translated.get('content')) or output_title
 
     session.save_title(output_title)
     logger.info("Title saved for session %s: %s", session_id, output_title)

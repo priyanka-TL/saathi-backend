@@ -1,7 +1,7 @@
 from chatbot.models import ChatStatus, CompanyChat, CompanyBotTypeChoices, LLMProvider, Voice, VoiceType
 from chatbot.constants.constants import (
-    DOWNLOAD_FILE_TOOL_NAME, MIP_HISTORY_REASON_FILES_SAVED, MIP_HISTORY_REASON_PLAN_FILES, MIP_IDS_KEY,
-    MIP_READY_MESSAGE, UNTRUSTED_TURN_KEY,
+    DOWNLOAD_FILE_NAME_KEY, DOWNLOAD_FILE_TOOL_NAME, DOWNLOAD_KEY, MIP_HISTORY_REASON_FILES_SAVED,
+    MIP_HISTORY_REASON_PLAN_FILES, MIP_IDS_KEY, MIP_READY_MESSAGE, UNTRUSTED_TURN_KEY,
 )
 from chatbot.constants.messages import MSG_MIP_DOWNLOAD_UNAVAILABLE, MSG_MIP_PLAN_UPDATED
 from chatbot.models.company_models import CompanyStateMachine
@@ -1162,7 +1162,7 @@ class CommonResponseHandler(BaseResponseHandler):
                 )
 
             from chatbot.models.chat_models import ChatSession as _ChatSession
-            from chatbot.services.mip.creation import save_mip_files
+            from chatbot.services.mip.creation import first_download_file_name, save_mip_files
             from chatbot.utils.media_preview.media_creation import render_template_to_pdf, render_docx_from_template
             # create_docx_from_args (hardcoded python-docx generation, no admin template) is kept
             # in media_creation.py for reference but intentionally no longer used here - DOCX now
@@ -1202,7 +1202,18 @@ class CommonResponseHandler(BaseResponseHandler):
 
             filename_base = os.path.splitext(filename)[0]
             translated_filename = filename_base
-            if language != 'en':
+            # A later download of the chat's saved MIP keeps the name its first download gave the user (already
+            # translated), whatever filename the model sent this time.
+            first_file_name = None
+            if mip_followup and not mip_followup.created:
+                try:
+                    first_file_name = first_download_file_name(session_id, mip_followup.mip.pk)
+                except Exception:
+                    logger.exception('[download_file] reading the first file name of MIP %s failed; using the '
+                                     'filename sent', mip_followup.mip.pk)
+            if first_file_name:
+                translated_filename = first_file_name
+            elif language != 'en':
                 try:
                     filename_voice_provider = Voice.objects.filter(
                         company_bot=company_bot, type=VoiceType.TextToText, language=language
@@ -1291,7 +1302,7 @@ class CommonResponseHandler(BaseResponseHandler):
             if docx_url:
                 download['docx_url'] = docx_url
             if display_filename:
-                download['file_name'] = display_filename
+                download[DOWNLOAD_FILE_NAME_KEY] = display_filename
 
             if mip_followup:
                 # A MIP download gets a fixed confirmation with whatever files rendered, without saying
@@ -1307,14 +1318,14 @@ class CommonResponseHandler(BaseResponseHandler):
                     bot_message = MIP_READY_MESSAGE
                 # The MIP and the chat's MIP tag go on the message too, so they don't depend on the
                 # files or on the start-date question being delivered.
-                extra_content_to_send = {'download': download} if download else {}
+                extra_content_to_send = {DOWNLOAD_KEY: download} if download else {}
                 extra_content_to_send.update(mip_followup.extra)
             elif not download:
                 bot_message, _ = self.get_error_message(company_bot, language)
                 extra_content_to_send = {}
             else:
                 bot_message = arguments.get('bot_message', f"Your file '{filename}' is ready to download.")
-                extra_content_to_send = {'download': download}
+                extra_content_to_send = {DOWNLOAD_KEY: download}
 
             preamble_already_sent = (kwargs.get('llm_extra_content') or {}).get('_text_streamed_to_ws', False)
             if preamble_already_sent:

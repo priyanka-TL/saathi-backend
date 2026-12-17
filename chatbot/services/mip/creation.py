@@ -52,16 +52,17 @@ from django.db import transaction
 from django.utils import timezone
 
 from chatbot.constants.constants import (
-    DAYS_PER_MONTH, DAYS_PER_WEEK, DEFAULT_LANGUAGE_CODE, DURATION_UNIT_MONTH_PREFIX, DURATION_UNIT_WEEK_PREFIX,
-    LOGGER_NAME, MIP_ARG_ACTION_PLAN, MIP_ARG_DURATION, MIP_ARG_GOAL, MIP_ARG_OBJECTIVE, MIP_ARG_SUCCESS_INDICATORS,
+    DAYS_PER_MONTH, DAYS_PER_WEEK, DEFAULT_LANGUAGE_CODE, DOWNLOAD_FILE_NAME_KEY, DOWNLOAD_KEY,
+    DURATION_UNIT_MONTH_PREFIX, DURATION_UNIT_WEEK_PREFIX, EXTRA_CONTENT_KEY, LOGGER_NAME, MIP_ARG_ACTION_PLAN,
+    MIP_ARG_DURATION, MIP_ARG_GOAL, MIP_ARG_OBJECTIVE, MIP_ARG_SUCCESS_INDICATORS,
     MIP_ARG_TITLE, MIP_BARE_NUMBER_RE, MIP_DURATION_DAYS_MAX, MIP_DURATION_DAYS_MIN, MIP_DURATION_JOIN_RE,
     MIP_DURATION_PLUS_JOIN_RE, MIP_DURATION_RE, MIP_FIELDS, MIP_FILE_DOCX, MIP_FILE_PDF, MIP_HISTORY_REASON_CREATED,
     MIP_HISTORY_REASON_PLAN_EDITED,
-    MIP_MAX_PER_CHAT_KEY, MIP_NUMBER_RE, MIP_OTHER_PARAMS_KEY, MIP_RULE_PLACEHOLDER_END_DATE,
+    MIP_IDS_KEY, MIP_MAX_PER_CHAT_KEY, MIP_NUMBER_RE, MIP_OTHER_PARAMS_KEY, MIP_RULE_PLACEHOLDER_END_DATE,
     MIP_RULE_PLACEHOLDER_START_DATE, MIP_RULE_PLACEHOLDER_TITLE, MIP_STEP_ACTION, MIP_STEP_STATUS,
     MIP_STEP_STATUS_PENDING, MIP_STEP_WEEK, MIP_TITLE_LABEL_RE,
 )
-from chatbot.models import ChatSession, Mip, MipDetails, Profile
+from chatbot.models import ChatSession, CompanyChat, Mip, MipDetails, Profile
 from chatbot.models.enums import MipStatus
 from chatbot.services.mip import check_in_engine
 from chatbot.services.mip.common import format_day
@@ -525,6 +526,21 @@ def saved_mip_goal(chat_session):
     return (MipDetails.objects.filter(mip__chat_session_id=chat_session.pk)
             .order_by('-mip__created_at', '-mip__pk')
             .values_list('goal', flat=True)
+            .first())
+
+
+def first_download_file_name(session_id, mip_id):
+    """
+    The file name the user got on this MIP's first download that had files (from that download's saved chat
+    message), or None. Later downloads of the MIP reuse it, so the files keep one name: the model makes up a new
+    `filename` on each download_file call. Looked up per MIP, so another MIP in the same chat keeps its own name.
+    """
+    extra = f'other_params__{EXTRA_CONTENT_KEY}'
+    return (CompanyChat.objects
+            .filter(session=session_id, **{f'{extra}__{MIP_IDS_KEY}__contains': [mip_id],
+                                           f'{extra}__{DOWNLOAD_KEY}__has_key': DOWNLOAD_FILE_NAME_KEY})
+            .order_by('created_at', 'pk')
+            .values_list(f'{extra}__{DOWNLOAD_KEY}__{DOWNLOAD_FILE_NAME_KEY}', flat=True)
             .first())
 
 

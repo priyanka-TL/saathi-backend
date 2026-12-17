@@ -1,3 +1,4 @@
+from chatbot.constants.constants import DEFAULT_INTRO_USER_MESSAGE, INTRO_USER_MESSAGE_PARAM
 from chatbot.models import Profile, LLMProvider, CompanyChat
 import json
 
@@ -17,13 +18,13 @@ def _merge_consecutive_roles(messages):
                 merged[-1]['content'] = prev or new
     return merged
 
-def format_message_as_per_openai_format(chats, intro=None):
+def format_message_as_per_openai_format(chats, intro=None, intro_user_message=DEFAULT_INTRO_USER_MESSAGE):
     ai_user = Profile.objects.values("id").get(id=1)
     if intro:
         messages = [
             {
                 'role': 'user',
-                'content': "Hello"
+                'content': intro_user_message
             }, {
                 'role': 'assistant',
                 'content': intro
@@ -147,7 +148,10 @@ def format_message_as_per_bedrock_format(chats, intro=None, other_info=None):
 
 
 def get_guided_chat(company_bot, company_chats, intro=None, other_info=None):
-    return format_message_as_per_openai_format(chats=company_chats, intro=intro)
+    intro_user_message = (getattr(company_bot, 'other_params', None) or {}).get(INTRO_USER_MESSAGE_PARAM)
+    return format_message_as_per_openai_format(
+        chats=company_chats, intro=intro, intro_user_message=intro_user_message or DEFAULT_INTRO_USER_MESSAGE
+    )
 
 
 def convert_llama_to_openai_tool(llama_tool_call):

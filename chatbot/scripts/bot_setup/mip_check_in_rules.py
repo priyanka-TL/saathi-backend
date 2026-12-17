@@ -98,6 +98,8 @@ an existing row inactive (never deletes it) and never creates one.
    be used (it names {end_date}, which is never saved while this is asked)
    is replaced by a date-free question. An ask counts only once its message
    is saved; otherwise it is asked again at the next chat opening.
+9. ASK_START_DATE names the MIP (message_template only): "When would you
+   like to start working on your **{title}** MIP?", with the saved title.
 """
 
 FLOW_ROUTE = 'saathi'
@@ -130,7 +132,7 @@ RULES = [
     _rule(
         'ASK_START_DATE', 'Start date question and daily reminder', 'MIP_CREATED', 'EVERY_N_DAYS',
         every_n_days=1, max_asks=None, priority=10,
-        message_template='When would you like to start working on this MIP?',
+        message_template='When would you like to start working on your **{title}** MIP?',
     ),
     _rule(
         'PROGRESS_CHECK_IN', 'Progress check-in', 'START_DATE_SET', 'EVERY_N_DAYS',

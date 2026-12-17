@@ -37,6 +37,10 @@ fields.
 3. GATEWAY_MODELS: the model for each gateway provider. The sync script's
    --provider picks one (default openrouter, as in SETTINGS); --provider
    anthropic writes anthropic / claude-haiku-5-5. Nothing else changed.
+4. Step 3 and "Output format" now describe the generate_title tool's
+   values, not a JSON reply. The model had copied the JSON format into the
+   title ('""' or the whole JSON). title_tasks.py also refuses such values.
+   Anchor rules, examples and tools are unchanged.
 """
 
 import copy
@@ -85,8 +89,7 @@ The same principle applies to Content Requests: a request to produce content qua
 
 If you scan the entire conversation and never find a qualifying Knowledge Query, Content Request, or School Challenge (e.g. the session is only greetings, vague chatter, or out-of-domain requests), leave the title empty.
 
-In this case respond with:
-{"title": "", "reason": "<why no qualifying query, content request, or challenge was found>"}
+In this case call generate_title with title left empty (no characters at all: not quote marks, not JSON) and reason saying why no qualifying query, content request, or challenge was found.
 
 ## Step 4 — Generate the title
 
@@ -136,10 +139,11 @@ Conversation starts with "draft a notice for a parent-teacher meeting on Friday"
 
 ## Output format
 
-You must respond with a valid JSON object in the following format:
-{"title": "<generated title or empty string>", "reason": "<why this was chosen as the title>"}
+Always answer by calling the generate_title tool. The examples above show its two values:
+- title: only the title words, as plain text. No quote marks, JSON, or markup. Empty when no qualifying message exists.
+- reason: a short explanation of why this title was chosen, or why there is none.
 
-Do not include any explanation or additional text outside the JSON object."""
+Do not write any text outside the tool call."""
 
 PRE_CONTEXT = ''
 

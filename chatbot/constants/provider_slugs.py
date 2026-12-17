@@ -23,3 +23,10 @@ VOICE_PROVIDER_TO_SLUG = {
     VoiceProvider.CUSTOM_LLM: CUSTOM_LLM,
 }
 SLUG_TO_VOICE_PROVIDER = {slug: provider for provider, slug in VOICE_PROVIDER_TO_SLUG.items()}
+
+# Text-to-text providers whose quick-reply chips, when at least two of them contain a digit ("Step 1",
+# "Step 2"), are translated in one request, one chip per line (chatbot/celery_tasks/handle_message.py). Google
+# translates a lone short chip inconsistently ("Step 2" became "चरण दो" next to "चरण 4"), but chips sent together
+# come back consistent. Other chip sets and other providers keep one request per chip: Bhashini (AI4BHARAT) merges
+# the lines into one.
+CHIP_JOINED_TRANSLATION_PROVIDER_SLUGS = (GOOGLE,)
