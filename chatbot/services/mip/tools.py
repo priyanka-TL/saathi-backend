@@ -18,7 +18,9 @@ chatbot/scripts/bot_setup/saathi_bot.py TOOL_CONTEXT.
   reply asks for an exact date. Within one turn, no date is saved after another start-date reply of that turn
   (`turn_extra`), so a proposal is never confirmed by the model's own second call. If the bot wrote one of these
   questions itself (no markers), a date given right after it gets a confirmation that names the change instead of
-  "Keep it" / "Change it" again (_question_before_own_reply). Every saved-date reply sets its chips itself
+  "Keep it" / "Change it" again (_question_before_own_reply). A real day before the MIP's creation day gets no
+  message: the result gives the dates and the model writes the reply (asking again, or Keep it / Change it when no
+  question was open). Every saved-date reply sets its chips itself
   (quick_reply_chips: the Keep it / Change it pair, or none), so the model can't add its own.
 - claim_mip_completion {mip_id, withdraw?}: the user said the MIP is complete (or not, after all);
   completion.claim_completion. The result says whether the start date is still needed.
@@ -78,6 +80,8 @@ from chatbot.constants.constants import (
     MIP_TOOL_NEXT_START_DATE_CONFIRM_DATE, MIP_TOOL_NEXT_START_DATE_GUESS_FIRST_TIME,
     MIP_TOOL_NEXT_START_DATE_KEPT, MIP_TOOL_NEXT_START_DATE_NONE_SAVED,
     MIP_TOOL_NEXT_START_DATE_REFUSED, MIP_TOOL_NEXT_START_DATE_SAVED,
+    MIP_START_DATE_REFUSED_BEFORE_CREATION, MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_ASK,
+    MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_CONFIRM, MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_FIRST,
     MIP_TOOL_NEXT_START_DATE_SAVED_BEFORE_COMPLETION, MIP_TOOL_NEXT_STEPS_SAVED,
     MIP_TOOL_RESULT_ASK_NEW_DATE, MIP_TOOL_RESULT_CONFIRM_CHANGE, MIP_TOOL_RESULT_CONFIRM_DATE, MIP_TOOL_RESULT_ERROR,
     MIP_TOOL_RESULT_KEPT,
@@ -89,6 +93,7 @@ from chatbot.constants.messages import (
     MIP_MSG_START_DATE_CONFIRM_CHANGE, MIP_MSG_START_DATE_CONFIRM_CHANGE_TO, MIP_MSG_START_DATE_CONFIRM_GUESS,
     MIP_MSG_START_DATE_SAME_AS_SAVED,
     MIP_MSG_START_DATE_DEFAULTED, MIP_MSG_START_DATE_DEFAULTED_TODAY, MIP_MSG_START_DATE_KEEP_EXISTING,
+    MIP_MSG_START_DATE_DEFAULTED_BEFORE_CREATION, MIP_MSG_START_DATE_DEFAULTED_BEFORE_CREATION_TODAY,
     MIP_MSG_START_DATE_KEPT, MIP_MSG_START_DATE_UPDATE_FAILED, MIP_MSG_START_DATE_SET,
     MIP_MSG_START_DATE_SET_BEFORE_COMPLETION, MIP_MSG_START_DATE_SET_PAST,
     MIP_MSG_START_DATE_UNKNOWN, MIP_MSG_START_DATE_UNKNOWN_KEEP_EXISTING,
@@ -227,12 +232,19 @@ def _set_start_date(mip, arguments, call):
             if result.reason == MIP_START_DATE_REFUSED_ALREADY_SET:
                 return _start_date_reply(MIP_TOOL_RESULT_CONFIRM_CHANGE, mip, MIP_MSG_START_DATE_CONFIRM_CHANGE,
                                          MIP_TOOL_NEXT_START_DATE_CONFIRM_CHANGE, start=result.previous_start)
+            if result.reason == MIP_START_DATE_REFUSED_BEFORE_CREATION:
+                return _before_creation_confirm_reply(mip, arguments.get(MIP_TOOL_ARG_START_DATE),
+                                                      result.previous_start)
             return _start_date_reply(MIP_TOOL_RESULT_REFUSED, mip, MIP_MSG_START_DATE_KEEP_EXISTING,
                                      MIP_TOOL_NEXT_START_DATE_KEPT, start=result.previous_start)
-        fields = {'mip_id': mip.pk, 'message': refusal_message(result.reason, created_on=created_day(mip))}
+        fields = {'mip_id': mip.pk, 'message': refusal_message(result.reason, created_on=created_day(mip),
+                                                               given=arguments.get(MIP_TOOL_ARG_START_DATE))}
+        # A day before the creation day: the message already asks again, so it is relayed as it is.
+        next_line = MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_FIRST \
+            if result.reason == MIP_START_DATE_REFUSED_BEFORE_CREATION else MIP_TOOL_NEXT_START_DATE_REFUSED
         if result.attempts_left is not None:
             fields['attempts_left_before_creation_date_is_used'] = result.attempts_left
-        return MipToolResult(_result(MIP_TOOL_RESULT_REFUSED, next=MIP_TOOL_NEXT_START_DATE_REFUSED, **fields), {})
+        return MipToolResult(_result(MIP_TOOL_RESULT_REFUSED, next=next_line, **fields), {})
 
     saved = result.mip
     claimed = saved.completion_reported_on is not None and saved.end_date is None
@@ -286,9 +298,22 @@ def _saved_start_date_gate(mip, arguments, call, *, choice, unknown, no_usable_d
         return _start_date_reply(MIP_TOOL_RESULT_CONFIRM_CHANGE, mip, MIP_MSG_START_DATE_CONFIRM_CHANGE,
                                  MIP_TOOL_NEXT_START_DATE_CONFIRM_CHANGE)
     created_on = created_day(mip)
-    if check_start_date(status=mip.status, start_date=start_date, start_date_unknown=unknown and not no_usable_date,
-                        created_on=created_on):
-        # Unreadable, not a real date, or before the creation day: the saved date stays, nothing is counted.
+    refused = check_start_date(status=mip.status, start_date=start_date,
+                               start_date_unknown=unknown and not no_usable_date, created_on=created_on)
+    if refused == MIP_START_DATE_REFUSED_BEFORE_CREATION:
+        # A real day before the creation day: no message, the model writes the reply from the dates. Nothing is
+        # saved or counted.
+        if asked or _question_before_own_reply(call.session_id, mip):
+            logger.info('[mip] MIP %s: start date %s is before the creation day; new date asked again (session %s)',
+                        mip.pk, start_date, call.session_id)
+            return MipToolResult(_result(MIP_TOOL_RESULT_REFUSED, **_before_creation_fields(mip, start_date),
+                                         next=MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_ASK),
+                                 _new_date_question(mip))
+        logger.info('[mip] MIP %s: start date %s is before the creation day; asked whether to change %s '
+                    '(session %s)', mip.pk, start_date, mip.start_date, call.session_id)
+        return _before_creation_confirm_reply(mip, start_date, mip.start_date)
+    if refused:
+        # Unreadable or not a real date: the saved date stays, nothing is counted.
         logger.info('[mip] start date %r for MIP %s refused; saved start date %s kept', start_date, mip.pk,
                     mip.start_date)
         return _start_date_reply(MIP_TOOL_RESULT_REFUSED, mip, MIP_MSG_START_DATE_KEEP_EXISTING,
@@ -327,6 +352,27 @@ def _saved_start_date_gate(mip, arguments, call, *, choice, unknown, no_usable_d
 
 
 _KEEP_OR_CHANGE_CHIPS = (MIP_START_DATE_CHIP_KEEP, MIP_START_DATE_CHIP_CHANGE)
+
+
+def _confirm_change_extra(mip):
+    """extra of a reply that asks "Would you like to change it?" for this MIP (chips Keep it / Change it)."""
+    return {**_change_question_ended(), MIP_START_DATE_CHANGE_ASKED_KEY: mip.pk,
+            QUICK_REPLY_CHIPS_KEY: list(_KEEP_OR_CHANGE_CHIPS)}
+
+
+def _before_creation_fields(mip, given):
+    """The facts of a real day before the creation day (no message: the model writes the reply)."""
+    return {'mip_id': mip.pk, 'title': mip.title, 'date_given': format_day(parse_iso_date(given)),
+            'plan_created_on': format_day(created_day(mip))}
+
+
+def _before_creation_confirm_reply(mip, given, saved_start):
+    """A day before the creation day given with no start-date question open: the model says it can't be the start
+    date and asks whether to change the saved one (Keep it / Change it). Nothing is saved."""
+    return MipToolResult(_result(MIP_TOOL_RESULT_CONFIRM_CHANGE, **_before_creation_fields(mip, given),
+                                 saved_start_date_text=format_day(saved_start),
+                                 next=MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_CONFIRM),
+                         _confirm_change_extra(mip))
 
 # extra of a reply that ends both start-date questions ("Would you like to change it?" and "What date ...?"): a later
 # call in the same turn (the tool loop merges every call's extra into the reply) can't leave either question open on a
@@ -453,9 +499,7 @@ def _start_date_reply(result, mip, template, next_line, *, start=None, extra=Non
     start = start or mip.start_date
     if extra is None:
         # The Keep it / Change it question stays open on its own reply; every other reply ends both questions.
-        extra = _change_question_ended()
-        if result == MIP_TOOL_RESULT_CONFIRM_CHANGE:
-            extra.update({MIP_START_DATE_CHANGE_ASKED_KEY: mip.pk, QUICK_REPLY_CHIPS_KEY: list(_KEEP_OR_CHANGE_CHIPS)})
+        extra = _confirm_change_extra(mip) if result == MIP_TOOL_RESULT_CONFIRM_CHANGE else _change_question_ended()
     return MipToolResult(_result(result, mip_id=mip.pk, start_date=start.isoformat(),
                                  message=template.format(title=mip.title, start_date=format_day(start)),
                                  next=next_line), extra)
@@ -500,7 +544,12 @@ def _acknowledgement(mip, result, unknown, today):
         template = MIP_MSG_START_DATE_SET_BEFORE_COMPLETION
     elif result.defaulted:
         # The creation day is saved; say "today" only when the MIP was made today.
-        template = MIP_MSG_START_DATE_DEFAULTED_TODAY if mip.start_date == today else MIP_MSG_START_DATE_DEFAULTED
+        today_text = mip.start_date == today
+        if result.defaulted_reason == MIP_START_DATE_REFUSED_BEFORE_CREATION:
+            template = (MIP_MSG_START_DATE_DEFAULTED_BEFORE_CREATION_TODAY if today_text
+                        else MIP_MSG_START_DATE_DEFAULTED_BEFORE_CREATION)
+        else:
+            template = MIP_MSG_START_DATE_DEFAULTED_TODAY if today_text else MIP_MSG_START_DATE_DEFAULTED
     elif unknown:
         template = MIP_MSG_START_DATE_UNKNOWN
     elif mip.start_date < today:

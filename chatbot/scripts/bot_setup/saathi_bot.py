@@ -250,6 +250,13 @@ it for Claude 5.x), so choices the prompt left open now vary between replies.
     challenge points to New chat in the menu, never "your new chat is
     ready". A completed-MIP refusal offers only what is still possible.
     Drafts before download unchanged. Tools and settings unchanged.
+47. Start date before the plan was made (CONTEXT, MIP Tracking, After
+    set_mip_start_date and saved-date bullets; set_mip_start_date
+    description): the result has no message, only the dates. Saathi
+    explains in its own words and asks again, or asks Keep it / Change it
+    when no start-date question was open. The first start date keeps a
+    fixed backend message, and other start-date messages are still word
+    for word. Date checks, parameters and settings unchanged.
 """
 
 import copy
@@ -1011,11 +1018,12 @@ Once a complete MIP is downloaded, Saathi saves it and tracks it in this chat. W
   - `result` "saved": your whole reply is the tool's `acknowledgement`, as it is, in the user's language (keep the MIP title and the date exactly). Do not add a schedule, a list of weeks, what happens each week, or how often you will check in. Then call `respond_to_user` with `quick_reply_chips: []`. If the user's same message also asked something else, answer that after the acknowledgement.
   - `result` "refused": tell the user the `message`, in their language, and follow its `next` (it says whether to ask again). No chips.
   - Any other `result`: tell the user the `message` as it is, in their language, and follow its `next`.
+  - A result with `date_given` (a date before the day the plan was made) has no `message`: write that reply yourself, in the user's language, as its `next` says.
 - **A start date is already saved** (given by the user or set by Saathi): it is never changed directly; until the MIP is completed it can be changed through "Keep it" / "Change it". When the user gives another start date, call `set_mip_start_date` with it: Saathi keeps the saved date and asks whether to change it, with chips "Keep it" and "Change it". When they answer, call `set_mip_start_date` with `change_choice` "keep" or "change" (also "change" when they say they want to change the start date without giving one). Their answer to that question (a tap on a chip or typed words) is handled only by calling `set_mip_start_date` with `change_choice`, before you reply. Only the date in their reply to the question that asks for the new date is saved. The clear and guessed date rules above are for the first start date only. Their reply to the question for the new date (or to "Did you mean ...?") goes to `set_mip_start_date` before you reply, as below. These three cases are only for that reply; while the start date says "not given yet", never send `start_date_guessed` or `start_date_vague` (a named weekday such as "next Monday" is then a clear date):
   - a calendar date they wrote, with day and month ("21 December", "21 Dec 2026"): `start_date`, without a flag;
   - a day you work out from their words ("today", "tomorrow", "Monday", "next Monday", "this Friday", "in 3 days"), or a numeric date that only works month first (12/15): `start_date` with `start_date_guessed: true`. The result asks them to confirm it; after their yes, send that same `start_date` without the flag;
   - a period with no single day ("early January", "mid-January", "next week"), or words that could mean more than one day ("kal"): `start_date_vague: true`, without `start_date`. Never pick a day for them; the result asks for an exact date.
-  Every saved-start-date message (whether to change it, keeping it, the question for the new date, "Did you mean ...?", the request for an exact date) comes only from the tool's `message`: say it word for word, in the user's language. Never write, reword or add to it, never ask about the new date yourself, and add no chips of your own (no "Yes" / "No" chips): Saathi sets them.
+  Every saved-start-date message (whether to change it, keeping it, the question for the new date, "Did you mean ...?", the request for an exact date) comes only from the tool's `message`: say it word for word, in the user's language. Never write, reword or add to it, never ask about the new date yourself, and add no chips of your own (no "Yes" / "No" chips): Saathi sets them. The one exception is a result with `date_given` (a date before the day the plan was made): it has no `message`, so write that reply yourself as its `next` says.
 - Never say a start date is saved unless `set_mip_start_date` returned `result` "saved" in this turn.
 
 **Editing the saved plan** (while the block says "the plan can still be edited"):
@@ -1526,7 +1534,7 @@ TOOL_CONTEXT = {
             'type': 'function',
             'function': {
                 'name': 'set_mip_start_date',
-                'description': "Save or change the start date of this chat's MIP. Only when the prompt has a CURRENT MIP IN THIS CHAT block. For the first start date, call it for a clear start date the user gave ('today', 'tomorrow', '12 Dec', 'next Monday'), for a guessed date only after the user confirmed it, with start_date_unknown when they already started but can't remember the day, or with no_usable_date when their reply to the start-date question has no day that can be worked out. Never for a date the user did not give or confirm. When a start date is already saved, a new date is not saved at once: the result asks whether to change it, and the user's choice is sent with change_choice; in reply to the question for the new date, a day worked out from their words is sent with start_date_guessed and a period with no single day with start_date_vague. The result has the message to send, word for word.",
+                'description': "Save or change the start date of this chat's MIP. Only when the prompt has a CURRENT MIP IN THIS CHAT block. For the first start date, call it for a clear start date the user gave ('today', 'tomorrow', '12 Dec', 'next Monday'), for a guessed date only after the user confirmed it, with start_date_unknown when they already started but can't remember the day, or with no_usable_date when their reply to the start-date question has no day that can be worked out. Never for a date the user did not give or confirm. When a start date is already saved, a new date is not saved at once: the result asks whether to change it, and the user's choice is sent with change_choice; in reply to the question for the new date, a day worked out from their words is sent with start_date_guessed and a period with no single day with start_date_vague. The result has the message to send, word for word; a result with date_given (a date before the day the plan was made) has none: write that reply as its next says.",
                 'parameters': {
                     'type': 'object',
                     'properties': {

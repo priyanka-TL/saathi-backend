@@ -45,8 +45,11 @@ ADMIN_MSG_MIP_RULE_SYNC_NOTE = (
 MIP_MSG_START_DATE_COMPLETED = 'This MIP is already completed, so its start date can no longer be changed.'
 # No example date and no ask: the bot asks again in its own words (MIP_TOOL_NEXT_START_DATE_REFUSED).
 MIP_MSG_START_DATE_INVALID = "I couldn't confirm the start date from your reply."
-MIP_MSG_START_DATE_BEFORE_CREATION = ("The start date can't be before {created_on}, the day this MIP was made. "
-                                      'Please share a date on or after it.')
+# A day before the creation day, at the first start date ({date_given}: the day the user gave, "15 November", with
+# the year only when it differs from the creation year; {created_day_month}: "25 November"). It asks again itself.
+# Once a start date is saved, the model writes this reply instead.
+MIP_MSG_START_DATE_BEFORE_CREATION = ('You said {date_given}. But this plan was made on {created_day_month}. Please '
+                                      'choose {created_day_month} or a later day. Which day would you like to choose?')
 # ── MIP start date: the acknowledgement the bot relays once a start date is saved (chatbot/services/mip/tools.py) ──
 # {title} is Mip.title, {start_date} the date written out ("9 December 2026").
 MIP_MSG_START_DATE_SET = "Got it! Your {title} MIP starts {start_date}. I'll check in with you from here."
@@ -55,7 +58,8 @@ MIP_MSG_START_DATE_UNKNOWN = ("Got it! Your {title} MIP started {start_date}, th
                               "I'll check in with you from here.")
 # A saved start date is changed only after the user chose "Change it" and then gave a valid date.
 MIP_MSG_START_DATE_CHANGED = "Updated! I’ve changed your **{title}** MIP start date to **{start_date}**."
-# While a start date is saved (given by the user or the creation-day default): an unusable date keeps it,
+# While a start date is saved (given by the user or the creation-day default): an unreadable or impossible date keeps
+# it (a real day before the creation day gets a reply the model writes, MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_*),
 MIP_MSG_START_DATE_KEEP_EXISTING = ("That date doesn’t look right. Let’s stick with your existing start date, "
                                     "**{start_date}**, for **{title}**.")
 # after "Change it", "can't remember the day" is no new date: the saved one stays,
@@ -91,6 +95,13 @@ MIP_MSG_START_DATE_DEFAULTED_TODAY = ("That didn't look like a real date, so I s
 MIP_MSG_START_DATE_DEFAULTED = ("That didn't look like a real date, so I set the start date for **{title}** to "
                                 "**{start_date}**, the day this MIP was created. You can change it anytime before "
                                 "the MIP is completed. I'll check in with you from here.")
+# The same two, when the last unusable reply was a real day before the creation day: the real reason is named.
+MIP_MSG_START_DATE_DEFAULTED_BEFORE_CREATION_TODAY = (
+    "Your plan was created today (**{start_date}**), so I've set today as the start date for **{title}**. You can "
+    "change it anytime before the MIP is completed. I'll check in with you from here.")
+MIP_MSG_START_DATE_DEFAULTED_BEFORE_CREATION = (
+    "Your plan was created on **{start_date}**, so I've set that day as the start date for **{title}**. You can "
+    "change it anytime before the MIP is completed. I'll check in with you from here.")
 # The same, once the user has said the MIP is complete: the completion date is asked next, so no check-in line.
 MIP_MSG_START_DATE_SET_BEFORE_COMPLETION = 'Got it! Your {title} MIP started {start_date}.'
 # ── MIP completion, close and step progress: replies the bot relays when a change is refused

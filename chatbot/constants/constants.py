@@ -201,7 +201,8 @@ MIP_RULE_PLACEHOLDER_START_DATE = 'start_date'
 MIP_RULE_PLACEHOLDER_END_DATE = 'end_date'
 
 # ── MIP start date (chatbot/services/mip/start_date.py) ──────────────────────
-# Why a start date was refused; the bot's reply for each is in messages.py.
+# Why a start date was refused; the bot's reply for each is in messages.py, except BEFORE_CREATION_DATE once a start
+# date is saved: the model writes that reply from the tool result's dates (MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_*).
 MIP_START_DATE_REFUSED_COMPLETED = 'MIP_COMPLETED'               # the MIP is completed: the start date is final
 MIP_START_DATE_REFUSED_INVALID = 'INVALID_DATE'                  # no date, or not a real date
 MIP_START_DATE_REFUSED_BEFORE_CREATION = 'BEFORE_CREATION_DATE'  # earlier than the day the MIP was generated
@@ -402,6 +403,38 @@ MIP_TOOL_NEXT_START_DATE_ASK_EXACT = (
     "Nothing was changed. Ask the user the message as it is, in the chat's language (keep the MIP title and the "
     'date exactly), and call no other MIP tool in this turn. No chips (quick_reply_chips []). When they reply, call '
     f'set_mip_start_date with their answer: {MIP_NEW_START_DATE_RULE}.'
+)
+# set_mip_start_date, a real day before the MIP's creation day: the result has no message, only the facts (date_given,
+# plan_created_on, title; saved_start_date_text when a start date is saved). The model writes the reply in its own
+# words, so it fits what the user said. No sample sentence: Haiku 5.5 copies examples.
+MIP_START_DATE_BEFORE_CREATION_RULE = (
+    'Nothing was saved. The date the user gave (date_given) is before the day this plan was created '
+    "(plan_created_on), so it can't be the start date. Write this reply yourself, in the chat's language, in simple "
+    'everyday words that fit what the user just said: say that date_given is before the day the plan was created, '
+    'plan_created_on, and that the plan can start that day or any day after it, naming both dates exactly as given '
+    "(the reason is the day the plan was created, not today's date). Keep it short and kind, never make the user "
+    'feel they did something wrong, and use no technical words such as invalid, validation or creation date.'
+)
+# In reply to a start-date question (after "Change it", a proposal, or a question the bot wrote itself): ask again.
+MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_ASK = (
+    MIP_START_DATE_BEFORE_CREATION_RULE + ' Then ask them for a start date from that day onwards. Call no other MIP '
+    'tool in this turn. No chips (quick_reply_chips []). When they reply with a date, call set_mip_start_date with '
+    f'it: {MIP_NEW_START_DATE_RULE}.'
+)
+# Given unprompted while a start date is saved: ask whether to change it (chips Keep it / Change it).
+MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_CONFIRM = (
+    MIP_START_DATE_BEFORE_CREATION_RULE + ' Then name their current start date (saved_start_date_text) and ask '
+    'whether they would like to change it; never ask for the new date yourself. Then call respond_to_user with '
+    f'quick_reply_chips exactly ["{MIP_START_DATE_CHIP_KEEP}", "{MIP_START_DATE_CHIP_CHANGE}"]. Their next message is '
+    f'the answer: call set_mip_start_date with change_choice "{MIP_START_DATE_CHOICE_KEEP}" or '
+    f'"{MIP_START_DATE_CHOICE_CHANGE}" before you reply.'
+)
+# The first start date (counted as an unusable reply, as before): a fixed message (MIP_MSG_START_DATE_BEFORE_CREATION)
+# that already asks again. No start_date_guessed / start_date_vague wording here: it made the model flag first dates.
+MIP_TOOL_NEXT_START_DATE_BEFORE_CREATION_FIRST = (
+    "Nothing was saved. Tell the user the message as it is, in the chat's language (keep the dates exactly). It "
+    'already asks again, so add no other question. Call no other MIP tool in this turn. No chips '
+    '(quick_reply_chips []).'
 )
 MIP_TOOL_NEXT_START_DATE_VAGUE_FIRST_TIME = (
     'Nothing was saved and nothing was counted. No start date is saved yet, so start_date_vague is not used here: '

@@ -11,7 +11,8 @@ The rules (scope 1.5.0, "Start Date Management"):
 - While no start date is saved, a reply with no usable date (unreadable, not a real date, before the
   creation date, or no_usable_date: the user answered the question but gave no date) counts as one
   attempt. At MIP_START_DATE_MAX_INVALID_ATTEMPTS the creation date is saved as the start date
-  ("defaulted"); before that, nothing else changes and the question goes on.
+  ("defaulted"); before that, nothing else changes and the question goes on. The result keeps the refusal
+  of that last reply (defaulted_reason), so the acknowledgement can name the real reason.
 - Once a start date is saved, an unusable new date is only refused: nothing changes, nothing is counted.
 - With allow_change=False a saved start date is never replaced (MIP_START_DATE_REFUSED_ALREADY_SET). This is checked
   under the row lock, so two messages saving at once can't overwrite the first date. The set_mip_start_date tool
@@ -61,6 +62,7 @@ class StartDateResult(NamedTuple):
     defaulted: bool = False          # the creation date was saved after the last allowed attempt
     previous_start: date | None = None  # the start date before this call (None: this was the first)
     attempts_left: int | None = None    # refused while no start date is saved: attempts before the default
+    defaulted_reason: str | None = None  # defaulted: the refusal (MIP_START_DATE_REFUSED_*) of the last reply
 
 
 def check_start_date(*, status, start_date, start_date_unknown, created_on):
@@ -77,9 +79,16 @@ def check_start_date(*, status, start_date, start_date_unknown, created_on):
     return None
 
 
-def refusal_message(reason, *, created_on):
-    """The English reply the bot relays for a refused start date."""
-    return _REFUSAL_MESSAGES[reason].format(created_on=format_day(created_on))
+def refusal_message(reason, *, created_on, given=None):
+    """The English reply the bot relays for a refused first start date (`given`: the date the user gave, YYYY-MM-DD).
+    Once a start date is saved, a day before the creation day gets a reply the model writes from the dates instead
+    (mip/tools.py)."""
+    day = parse_iso_date(given)
+    # "15 November"; the year only when it differs from the creation year, so "25 November 2025" is not read as
+    # the creation day.
+    date_given = '' if day is None else format_day(day) if day.year != created_on.year else f'{day.day} {day:%B}'
+    return _REFUSAL_MESSAGES[reason].format(created_on=format_day(created_on), date_given=date_given,
+                                            created_day_month=f'{created_on.day} {created_on:%B}')
 
 
 def save_start_date(mip_id, *, start_date=None, start_date_unknown=False, no_usable_date=False, today=None,
@@ -136,4 +145,4 @@ def save_start_date(mip_id, *, start_date=None, start_date_unknown=False, no_usa
     logger.info('[mip] MIP %s start date %s%s (planned end %s); next %s on %s', mip_id, new_start,
                 ' (defaulted to the creation date)' if defaulted else '', mip.planned_end_date,
                 mip.next_check_in_rule.code if mip.next_check_in_rule else None, mip.next_check_in_on)
-    return StartDateResult(mip, defaulted=defaulted, previous_start=previous)
+    return StartDateResult(mip, defaulted=defaulted, defaulted_reason=reason, previous_start=previous)
