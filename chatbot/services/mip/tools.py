@@ -25,7 +25,9 @@ chatbot/scripts/bot_setup/saathi_bot.py TOOL_CONTEXT.
 - complete_mip {mip_id, end_date | end_date_unknown | no_usable_date}: saves the completion date in one step, with no
   confirmation question: the day the user gave, or (they don't remember it) the day they said it was complete;
   completion.complete_mip, which needs their completion claim first. The result carries the congratulation the
-  bot relays. The tag becomes Completed.
+  bot relays. The tag becomes Completed. A future day is refused with wording that fits how they said it was
+  complete: the check-in wording when a progress check-in was sent that day or the day before
+  (_claim_answered_check_in), else the wording for telling Saathi on their own.
 - close_mip {mip_id, challenges}: the user can't complete it; completion.close_mip. The tag goes.
 - update_mip_progress {mip_id, step_numbers, done}: marks steps done or not done; completion.update_steps.
 - suggest_new_chat {new_challenge, known_details?}: the user wants a new challenge or plan in a chat that
@@ -66,6 +68,7 @@ from chatbot.constants.constants import (
     MIP_TOOL_ARG_END_DATE_UNKNOWN,
     MIP_TOOL_ARG_MIP_ID, MIP_TOOL_ARG_NO_USABLE_DATE, MIP_TOOL_ARG_START_DATE, MIP_TOOL_ARG_START_DATE_UNKNOWN,
     MIP_TOOL_ARG_KNOWN_DETAILS, MIP_TOOL_ARG_NEW_CHALLENGE, MIP_TOOL_ARG_STEP_NUMBERS, MIP_TOOL_ARG_WITHDRAW, MIP_TOOL_CLAIM_COMPLETION, MIP_TOOL_CLOSE, MIP_TOOL_COMPLETE,
+    MIP_CHECK_IN_CLAIM_REPLY_DAYS, MIP_CHECK_IN_KEY, MIP_COMPLETION_REFUSED_FUTURE, MIP_TOOL_NEXT_END_DATE_FUTURE,
     MIP_COMPLETION_REFUSED_NOT_CLAIMED, MIP_START_DATE_REFUSED_ALREADY_SET, MIP_START_DATE_REFUSED_COMPLETED, MIP_DOWNLOAD_NEXT_NEEDS_FRESH_REPLY, MIP_TOOLS_ALLOWED_WITH_RETRIEVED_TEXT,
     MIP_TOOL_NAMES, MIP_TOOL_NEXT_CLAIM_ASK_END_DATE, MIP_TOOL_NEXT_CLAIM_ASK_START_DATE, MIP_TOOL_NEXT_CLAIM_FIRST,
     MIP_TOOL_NEXT_CLAIM_WITHDRAWN, MIP_TOOL_NEXT_CLOSED, MIP_TOOL_NEXT_COMPLETED,
@@ -89,12 +92,14 @@ from chatbot.constants.messages import (
     MIP_MSG_START_DATE_KEPT, MIP_MSG_START_DATE_UPDATE_FAILED, MIP_MSG_START_DATE_SET,
     MIP_MSG_START_DATE_SET_BEFORE_COMPLETION, MIP_MSG_START_DATE_SET_PAST,
     MIP_MSG_START_DATE_UNKNOWN, MIP_MSG_START_DATE_UNKNOWN_KEEP_EXISTING,
-    MIP_MSG_COMPLETED, MIP_MSG_COMPLETED_REPORTED_DAY, MIP_MSG_TOOL_FAILED, MIP_MSG_TOOL_NEEDS_USER_REPLY,
+    MIP_MSG_COMPLETED, MIP_MSG_COMPLETED_REPORTED_DAY, MIP_MSG_END_DATE_FUTURE_AFTER_CHECK_IN, MIP_MSG_TOOL_FAILED,
+    MIP_MSG_TOOL_NEEDS_USER_REPLY,
     MIP_MSG_TOOL_NO_MIP, MIP_MSG_TOOL_NOT_ALLOWED,
 )
 from chatbot.models import ChatSession, CompanyChat, Mip, Profile
-from chatbot.models.enums import MipStatus
+from chatbot.models.enums import MipCheckInTrigger, MipStatus
 from chatbot.services.mip import completion
+from chatbot.services.mip.check_in_engine import check_in_rows, rules_for_mip
 from chatbot.services.mip.common import created_day, format_day, parse_iso_date
 from chatbot.services.mip.creation import prepare_download
 from chatbot.services.mip.indicator import mip_indicator_extra, mip_tag
@@ -538,6 +543,10 @@ def _complete(mip, arguments, call):
         if result.reason == MIP_COMPLETION_REFUSED_NOT_CLAIMED:
             return MipToolResult(_result(MIP_TOOL_RESULT_REFUSED, mip_id=mip.pk, message=result.message,
                                          next=MIP_TOOL_NEXT_CLAIM_FIRST), {})
+        if result.reason == MIP_COMPLETION_REFUSED_FUTURE:
+            message = MIP_MSG_END_DATE_FUTURE_AFTER_CHECK_IN if _claim_answered_check_in(mip) else result.message
+            return MipToolResult(_result(MIP_TOOL_RESULT_REFUSED, mip_id=mip.pk, message=message,
+                                         next=MIP_TOOL_NEXT_END_DATE_FUTURE), {})
         return _refused(mip, result)
     saved = result.mip
     end_date_text = format_day(saved.end_date)
@@ -550,6 +559,35 @@ def _complete(mip, arguments, call):
                    congratulation=template.format(title=saved.title, end_date=end_date_text),
                    next=MIP_TOOL_NEXT_COMPLETED)
     return MipToolResult(text, _tag_extra(call.session_id, status_before, saved.status))
+
+
+# Check-ins that ask how the MIP is going or whether it is complete (progress, midpoint, planned end, after the
+# end): their chips include "I've completed it". The date and report questions have other triggers.
+_PROGRESS_CHECK_IN_TRIGGERS = (MipCheckInTrigger.START_DATE_SET, MipCheckInTrigger.TIMELINE_ENDED)
+
+
+def _claim_answered_check_in(mip):
+    """Whether the user's completion claim answered a Saathi check-in: a progress check-in was sent on the day
+    they said it was complete, or up to MIP_CHECK_IN_CLAIM_REPLY_DAYS before. Only picks the wording of a
+    refused future day; a same-day claim made without replying to it gets that wording too, which still fits.
+    It never raises: the refusal is already counted, so a failure here only falls back to the other wording."""
+    claimed_on = mip.completion_reported_on
+    if claimed_on is None:
+        return False
+    try:
+        progress = {rule.code for rule in rules_for_mip(mip) if rule.trigger in _PROGRESS_CHECK_IN_TRIGGERS}
+        if not progress:
+            return False
+        for created_at, other_params in check_in_rows(mip).values_list('created_at', 'other_params'):
+            extra = other_params.get(EXTRA_CONTENT_KEY) if isinstance(other_params, dict) else None
+            code = extra.get(MIP_CHECK_IN_KEY) if isinstance(extra, dict) else None
+            days_before = (claimed_on - timezone.localtime(created_at).date()).days
+            if code in progress and 0 <= days_before <= MIP_CHECK_IN_CLAIM_REPLY_DAYS:
+                return True
+    except Exception:
+        logger.exception('[mip] reading the check-ins of MIP %s failed; future-day wording for a claim on '
+                         'their own is used', mip.pk)
+    return False
 
 
 def _close(mip, arguments, call):

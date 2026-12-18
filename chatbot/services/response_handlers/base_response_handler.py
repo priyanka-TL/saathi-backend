@@ -1594,9 +1594,9 @@ class BaseResponseHandler(ABC):
 
     @staticmethod
     def _without_new_plan_chip(session_id, chips):
-        """The chips without one that offers a new challenge or plan, when this chat has a MIP (any status): a chat
-        holds one MIP, and a new one needs a new chat (suggest_new_chat's button). The DB is read only when such a
-        chip is there; if that read fails, the chips are kept."""
+        """The chips without one that offers a new challenge, plan or chat, when this chat has a MIP (any status): a
+        chat holds one MIP, and a new one needs a new chat (suggest_new_chat's button; a chip can't open a chat). The
+        DB is read only when such a chip is there; if that read fails, the chips are kept."""
         if not isinstance(chips, list):
             return chips
         kept = [chip for chip in chips

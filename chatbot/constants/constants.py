@@ -229,6 +229,9 @@ MIP_HISTORY_REASON_COMPLETED = 'MIP completed'
 # Replies with no usable completion date (unreadable, or refused as FUTURE, BEFORE_START or BEFORE_CREATION) once the
 # user said the MIP is complete; at this many, the day they said it was complete becomes the completion date.
 MIP_COMPLETION_MAX_INVALID_ATTEMPTS = 2
+# A completion claim made on the day of a progress check-in, or up to this many days after it, answered that
+# check-in (picks the wording of a refused future completion day; chatbot/services/mip/tools.py).
+MIP_CHECK_IN_CLAIM_REPLY_DAYS = 1
 MIP_HISTORY_REASON_COMPLETION_DATE_INVALID = 'no usable completion date given'                   # an attempt is counted
 MIP_HISTORY_REASON_COMPLETION_DATE_DEFAULTED = 'completion date defaulted to the day it was reported'   # after the last
 MIP_HISTORY_REASON_CLOSED = 'MIP closed, not completed'
@@ -465,6 +468,11 @@ MIP_TOOL_NEXT_REFUSED = (
     "Tell the user the message in the chat's language and, if a date is needed, ask for it again in your own "
     'words; no chips (quick_reply_chips []). Nothing was saved.'
 )
+# A refused future completion day: the message already asks for the day, so no question of the model's own.
+MIP_TOOL_NEXT_END_DATE_FUTURE = (
+    "Tell the user the message as it is, in the chat's language: it already asks for the day. Ask no "
+    'other question and add no date of your own; no chips (quick_reply_chips []). Nothing was saved.'
+)
 MIP_TOOL_NEXT_CLAIM_FIRST = (
     'Nothing was saved. If the user said in this chat that the whole MIP is complete, call claim_mip_completion '
     'first, then complete_mip again. Otherwise ask them whether the whole MIP is complete, with quick_reply_chips '
@@ -498,8 +506,9 @@ MIP_NEW_CHAT_CARRY_MAX_CHARS = 2000
 # does it. Chips are written in English and translated afterwards, so one check covers every language.
 MIP_NEW_CHAT_CHIP_MARKER = 'new chat'
 # A chip whose (English) text contains one of these is dropped in a chat that has a MIP (any status): one MIP per
-# chat, so it can't start another (a new one needs a new chat, through suggest_new_chat's button).
-MIP_NEW_PLAN_CHIP_MARKERS = ('new challenge', 'new plan')
+# chat, so it can't start another (a new one needs a new chat, through suggest_new_chat's button). A chip only
+# sends its words into this chat, so a new-chat chip can't open one either.
+MIP_NEW_PLAN_CHIP_MARKERS = ('new challenge', 'new plan', 'new chat')
 
 # ── MIP check-in messages (chatbot/services/mip/check_in_messages.py) ────────
 # extra_content key of a saved check-in message: the rule code it asked (e.g. ASK_START_DATE).

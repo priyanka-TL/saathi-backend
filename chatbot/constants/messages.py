@@ -98,7 +98,12 @@ MIP_MSG_START_DATE_SET_BEFORE_COMPLETION = 'Got it! Your {title} MIP started {st
 MIP_MSG_COMPLETION_COMPLETED = 'This MIP was already completed on {end_date}, so it can no longer be changed.'
 MIP_MSG_COMPLETION_NO_START_DATE = 'I need the day you started this MIP before I can save the day you completed it.'
 MIP_MSG_END_DATE_INVALID = "I couldn't confirm the completion date from your reply."
-MIP_MSG_END_DATE_FUTURE = "The completion date can't be after today."
+# A completion day after today. The user has already finished, so these ask again in plain words: the first when
+# they told Saathi on their own, the second when they said it in reply to a check-in (picked in mip/tools.py).
+MIP_MSG_END_DATE_FUTURE = ("Since you've already completed your MIP, please share the date you finished it. You can "
+                           "choose today or any day before today, but not a future date.")
+MIP_MSG_END_DATE_FUTURE_AFTER_CHECK_IN = ("You said you've already completed it, so the day you finished will be today "
+                                          "or any day before today, not a future date. Which day did you finish it?")
 MIP_MSG_END_DATE_BEFORE_START = "The completion date can't be before {start_date}, the day this MIP started."
 MIP_MSG_END_DATE_BEFORE_CREATION = "The completion date can't be before {created_on}, the day this MIP was made."
 MIP_MSG_CLOSE_ALREADY_CLOSED = 'This MIP is already closed as not completed.'
